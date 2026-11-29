@@ -211,9 +211,11 @@ describe('B3: note origin and addressee', () => {
     await core.open_round(chair, { meeting_id, round: 'R1' });
     await core.submit_answer(seat, { meeting_id, round: 'R1', seat_id: 'a', body: 'y' });
     await core.chair_gate(chair, { meeting_id, result: 'pass' });
-    await core.openHumanMention(chair, { meeting_id, mention: { seat_id: 'a', text: 'Please elaborate' } });
+    const { packet_id } = await core.openHumanMention(chair, { meeting_id, mention: { seat_id: 'a', text: 'Please elaborate' } });
     const [note] = await notes(core, meeting_id);
     expect(note).toMatchObject({ origin: { kind: 'human', principal: chair }, addressee: 'a' });
+    // The caller gets the committed note's own packet_id back, not a re-lookup.
+    expect((note as { packet: { header: { packet_id: string } } }).packet.header.packet_id).toBe(packet_id);
   });
 
   it('keeps packet_sha independent of origin and addressee', async () => {

@@ -117,8 +117,9 @@ export class HostRunner {
     });
   }
 
-  mention(meeting_id: string, mention: Mention) {
-    return this.launch(meeting_id, async () => {
+  async mention(meeting_id: string, mention: Mention) {
+    let notePacketId: string | undefined;
+    const runner = await this.launch(meeting_id, async () => {
       const core = this.getCore();
       const state = await core.get_state(this.principal, { meeting_id });
       if (state.meeting_state === 'OPEN' || terminal(state.meeting_state)) stateConflict(state.meeting_state);
@@ -126,9 +127,12 @@ export class HostRunner {
       if (!addressed) throw { code: 'not_found' };
       cliSeat(addressed);
       // The facade mention route records the note as the human's, addressed to the seat.
-      await core.openHumanMention(this.principal, { meeting_id, mention });
+      // The committed note's packet_id rides back in the response so the app can anchor
+      // on exactly this note instead of re-identifying it in refreshed packets.
+      ({ packet_id: notePacketId } = await core.openHumanMention(this.principal, { meeting_id, mention }));
       return () => this.continueRun(meeting_id);
     });
+    return { runner, packet_id: notePacketId! };
   }
 
   resume(meeting_id: string) {

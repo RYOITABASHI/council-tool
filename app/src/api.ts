@@ -1,6 +1,6 @@
 import type {
   ApproveDecision, CliSeatKinds, CreateMeetingRequest, CreateMeetingResponse, GetPacketsResponse, GetStateResponse,
-  MeetingData, MeetingSummary, MentionRequest, PairingClaim, RunnerPhase, RunnerState,
+  MeetingData, MeetingSummary, MentionRequest, MentionResponse, PairingClaim, RunnerPhase, RunnerState,
 } from './types';
 
 export type FacadeErrorKind = 'unreachable' | 'unauthorized' | 'not_found' | 'http';
@@ -100,7 +100,7 @@ function isMeetingSummary(item: unknown): boolean {
 }
 
 const runnerPhases = new Set<unknown>([
-  'idle', 'running', 'awaiting_approval', 'error', 'done',
+  'idle', 'running', 'awaiting_approval', 'interrupted', 'error', 'done',
 ] satisfies RunnerPhase[]);
 
 function isRunnerState(data: unknown): data is RunnerState {
@@ -162,6 +162,14 @@ export async function startMeeting(baseUrl: string, token: string, meetingId: st
   return runner;
 }
 
+export async function resumeMeeting(baseUrl: string, token: string, meetingId: string): Promise<{ phase: string }> {
+  const { runner } = await post<{ runner: { phase: string } }>(
+    `${meetingUrl(baseUrl, meetingId)}/resume`, token, {},
+    data => isObject(data) && isObject(data.runner) && typeof data.runner.phase === 'string',
+  );
+  return runner;
+}
+
 export function fetchRunner(baseUrl: string, token: string, meetingId: string): Promise<RunnerState> {
   return withDeadline(signal => request<RunnerState>(
     `${meetingUrl(baseUrl, meetingId)}/runner`, token, signal, isRunnerState,
@@ -170,12 +178,15 @@ export function fetchRunner(baseUrl: string, token: string, meetingId: string): 
 
 export async function postMention(
   baseUrl: string, token: string, meetingId: string, body: MentionRequest,
-): Promise<RunnerState> {
-  const result = await post<RunnerState | { runner: RunnerState }>(
+): Promise<MentionResponse> {
+  const result = await post<RunnerState | MentionResponse>(
     `${meetingUrl(baseUrl, meetingId)}/mention`, token, body,
-    data => isRunnerState(data) || (isObject(data) && isRunnerState(data.runner)),
+    data => isRunnerState(data) ||
+      (isObject(data) && isRunnerState(data.runner) &&
+        (data.packet_id === undefined || typeof data.packet_id === 'string')),
   );
-  return isRunnerState(result) ? result : result.runner;
+  if (isRunnerState(result)) return { runner: result };
+  return { runner: result.runner, ...(result.packet_id === undefined ? {} : { packet_id: result.packet_id }) };
 }
 
 export async function postApprove(
