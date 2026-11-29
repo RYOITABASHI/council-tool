@@ -13,14 +13,14 @@ import { statementLead } from '../components/statementLead';
 import { formatTime, lineHeightFor, useTheme } from '../components/styles';
 import { loadFixtureMeeting, loadFixtureMeetings } from '../fixtures';
 import { pairIfUnconfigured } from '../pairing';
-import { loadSettings } from '../storage';
+import { getMeetingSeenTimes, loadSettings } from '../storage';
 import { isPacketKind } from '../types';
 import type { MeetingData, MeetingState, MeetingSummary } from '../types';
 
 type Tone = 'accentText' | 'amber' | 'red' | 'blue' | 'violet';
 const badges: Record<MeetingState, { label: string; tone: Tone }> = {
   APPROVED: { label: '承認済み', tone: 'accentText' },
-  AWAITING_APPROVAL: { label: '承認待ち', tone: 'amber' },
+  AWAITING_APPROVAL: { label: '承認待ち', tone: 'red' },
   REJECTED: { label: '却下', tone: 'red' },
   OPEN: { label: '進行中', tone: 'blue' },
   CREATED: { label: '進行中', tone: 'blue' },
@@ -42,7 +42,11 @@ function meetingDate(value: string): string {
   const time = formatTime(value);
   if (!time) return '';
   const date = new Date(value);
-  return date.toDateString() === new Date().toDateString() ? time : `${date.getMonth() + 1}/${date.getDate()}`;
+  const today = new Date();
+  if (date.toDateString() === today.toDateString()) return time;
+  today.setDate(today.getDate() - 1);
+  if (date.toDateString() === today.toDateString()) return '昨日';
+  return `${date.getMonth() + 1}/${date.getDate()}`;
 }
 
 function timeOf(value: string): number {
@@ -77,7 +81,7 @@ function latestPreview({ packets }: MeetingData): Preview | undefined {
 }
 
 type Source = 'facade' | 'fixture';
-type SessionList = { source: Source; meetings: MeetingSummary[] };
+type SessionList = { source: Source; meetings: MeetingSummary[]; seen: Map<string, number> };
 type Previews = Record<string, Preview | undefined>;
 /** Each meeting's seats with their kinds (get_state's role), from the same read as the preview. */
 type Rosters = Record<string, readonly RosterSeat[] | undefined>;
@@ -179,15 +183,19 @@ function StatePill({ state }: { state: MeetingState }) {
   );
 }
 
-function SessionRow({ meeting, source, preview, roster }: {
-  meeting: MeetingSummary; source: Source; preview?: Preview; roster?: readonly RosterSeat[];
+function SessionRow({ meeting, source, preview, roster, seenAt }: {
+  meeting: MeetingSummary; source: Source; preview?: Preview; roster?: readonly RosterSeat[]; seenAt?: number;
 }) {
   const { colors, ui } = useTheme();
-  const timestamp = meetingDate(meeting.updated_at || meeting.created_at);
+  const updatedAt = meeting.updated_at || meeting.created_at;
+  const timestamp = meetingDate(updatedAt);
+  const hasNew = seenAt !== undefined && Date.parse(updatedAt) > seenAt;
   const seatPreview = meeting.seat_ids.join('・');
   return (
-    <Pressable accessibilityRole="button"
-      onPress={() => router.push({ pathname: '/meeting', params: { source, meetingId: meeting.meeting_id } })}
+    <Pressable accessibilityRole="button" accessibilityHint={hasNew ? '新着あり' : undefined}
+      onPress={() => router.push({
+        pathname: '/meeting', params: { source, meetingId: meeting.meeting_id, updatedAt },
+      })}
       style={({ pressed }) => [styles.row, { backgroundColor: pressed ? colors.pressed : colors.listSurface }]}>
       <GroupAvatar seatIds={meeting.seat_ids} roster={roster} />
       <View style={styles.details}>
@@ -204,7 +212,10 @@ function SessionRow({ meeting, source, preview, roster }: {
       {/* Time over state, LINE-style. The column is as wide as its wider item and the time stretches
           across it, so the time is never boxed to its exact measured width. */}
       <View style={styles.side}>
-        {!!timestamp && <Text numberOfLines={1} style={[ui.muted, styles.timestamp]}>{timestamp}</Text>}
+        <View style={styles.rowTime}>
+          {hasNew && <View style={[styles.unreadDot, { backgroundColor: colors.accentText }]} />}
+          {!!timestamp && <Text numberOfLines={1} style={[ui.muted, styles.timestamp]}>{timestamp}</Text>}
+        </View>
         <StatePill state={meeting.meeting_state} />
       </View>
     </Pressable>
@@ -246,8 +257,11 @@ export default function SessionsScreen() {
         const meetings = source === 'facade'
           ? await fetchMeetings(facadeUrl, token)
           : loadFixtureMeetings();
+        const seen = source === 'facade'
+          ? await getMeetingSeenTimes(facadeUrl, meetings.map(meeting => meeting.meeting_id))
+          : new Map<string, number>();
         if (!focused) return;
-        setList({ source, meetings });
+        setList({ source, meetings, seen });
         if (source === 'fixture') {
           const next: Previews = {};
           const nextRosters: Rosters = {};
@@ -324,7 +338,7 @@ export default function SessionsScreen() {
           sections={sectionsOf(list.meetings)}
           keyExtractor={item => item.meeting_id}
           renderItem={({ item }) => <SessionRow meeting={item} source={list.source} preview={previews[item.meeting_id]}
-            roster={rosters[item.meeting_id]} />}
+            roster={rosters[item.meeting_id]} seenAt={list.seen.get(item.meeting_id)} />}
           renderSectionHeader={({ section }) => (
             <Text accessibilityRole="header" style={[ui.muted, styles.sectionTitle, { backgroundColor: colors.listSurface }]}>
               {section.title}  {section.data.length}
@@ -352,6 +366,8 @@ const avatarSize = 54;
 const ringWidth = 2;
 
 const styles = StyleSheet.create({
+  rowTime: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 5 },
+  unreadDot: { width: 7, height: 7, borderRadius: 4 },
   screen: { flex: 1 },
   list: { width: '100%', maxWidth: 800, alignSelf: 'center', paddingBottom: 8 },
   sectionTitle: { fontSize: 12, fontWeight: '600', paddingHorizontal: 18, paddingTop: 14, paddingBottom: 4 },

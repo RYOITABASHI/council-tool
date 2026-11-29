@@ -91,10 +91,10 @@ try {
 
   const mention = { method: 'POST', path: '/meetings/m-123/mention', body: mentionBody };
   await check('postMention sends the addressee and text', { status: 202, body: runner }, mention, async () => {
-    assert.deepEqual(await postMention(baseUrl, token, meetingId, mentionBody), runner);
+    assert.deepEqual(await postMention(baseUrl, token, meetingId, mentionBody), { runner });
   });
   await check('postMention parses a wrapped runner', { status: 202, body: { runner } }, mention, async () => {
-    assert.deepEqual(await postMention(baseUrl, token, meetingId, mentionBody), runner);
+    assert.deepEqual(await postMention(baseUrl, token, meetingId, mentionBody), { runner });
   });
 
   const approval = { method: 'POST', path: '/meetings/m-123/approve' };

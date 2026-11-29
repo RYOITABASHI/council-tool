@@ -10,14 +10,13 @@ export function SynthesisCard({ entry, onPress }: { entry: PacketEntry<'synthesi
 
   return (
     <Pressable accessibilityRole="button" accessibilityHint="統合結果の詳細を開く" onPress={onPress}
-      style={[ui.card, ui.systemCard, styles.pinned, { backgroundColor: colors.pale, borderColor: colors.accent }]}>
-      <Text style={ui.title}>統合結果</Text>
-      {!!summary && <Text style={ui.body}>{summary}</Text>}
-      <Text style={[ui.muted, { color: colors.accentText }]}>詳細</Text>
+      style={({ pressed }) => [styles.pinned, { backgroundColor: pressed ? colors.pressed : colors.pale }]}>
+      <Text style={[ui.label, { color: colors.accentText }]}>固定済みの統合結果 ›</Text>
+      {!!summary && <Text numberOfLines={1} style={ui.muted}>{summary}</Text>}
     </Pressable>
   );
 }
 
 const styles = StyleSheet.create({
-  pinned: { borderWidth: 1, padding: 14 },
+  pinned: { paddingHorizontal: 12, paddingVertical: 6, minHeight: 44, justifyContent: 'center', borderRadius: 8 },
 });
