@@ -23,17 +23,41 @@ export COUNCIL_HOME COUNCIL_HTTP_PORT COUNCIL_PIDFILE
 COUNCIL_PAIRING_ARM=${COUNCIL_PAIRING_ARM-1}
 export COUNCIL_PAIRING_ARM
 
+# A pidfile PID is trusted only when the process behind it is verifiably
+# the facade: a recycled PID can belong to an unrelated process, which
+# must not suppress startup. The facade's launch form is
+# `node dist/http/server.js` (see the launcher below and run-facade.sh);
+# /proc/<pid>/cmdline exposes it on the Linux and Android userlands these
+# scripts target. When the cmdline cannot be read (or is empty, e.g. a
+# zombie), the PID counts as unverified and the port health check below
+# stays the arbiter. Keep in sync with check-facade.sh.
+facade_pid_verified() {
+    _fpid=$1
+    case $_fpid in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$_fpid" -gt 1 ] || return 1
+    kill -0 "$_fpid" 2>/dev/null || return 1
+    _fcmd=$(cat "/proc/$_fpid/cmdline" 2>/dev/null | tr '\0' ' ')
+    [ -n "$_fcmd" ] || return 1
+    case $_fcmd in
+        node\ *|*/node\ *) ;;
+        *) return 1 ;;
+    esac
+    case $_fcmd in
+        *\ dist/http/server.js\ *|*\ dist/http/server.js|\
+*\ */dist/http/server.js\ *|*\ */dist/http/server.js) ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
 if [ -f "$COUNCIL_PIDFILE" ]; then
     pid=$(cat "$COUNCIL_PIDFILE")
-    case $pid in
-        ''|*[!0-9]*) ;;
-        *)
-            if [ "$pid" -gt 1 ] && kill -0 "$pid" 2>/dev/null; then
-                printf 'Facade already running (pid %s)\n' "$pid"
-                exit 0
-            fi
-            ;;
-    esac
+    if facade_pid_verified "$pid"; then
+        printf 'Facade already running (pid %s)\n' "$pid"
+        exit 0
+    fi
 fi
 
 if curl --max-time 2 -fsS "http://127.0.0.1:$COUNCIL_HTTP_PORT/health" >/dev/null 2>&1; then

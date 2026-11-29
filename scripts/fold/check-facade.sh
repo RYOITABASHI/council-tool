@@ -79,14 +79,41 @@ utc_now() {
     date -u '+%Y-%m-%dT%H:%M:%SZ'
 }
 
+# A pidfile PID is trusted only when the process behind it is verifiably
+# the facade: a recycled PID can belong to an unrelated process, which
+# the restart path below must never signal. The facade's launch form is
+# `node dist/http/server.js` (see start-facade.sh and run-facade.sh);
+# /proc/<pid>/cmdline exposes it on the Linux and Android userlands these
+# scripts target. When the cmdline cannot be read (or is empty, e.g. a
+# zombie), the PID counts as unverified: no liveness, no kill. Keep in
+# sync with start-facade.sh.
+facade_pid_verified() {
+    _fpid=$1
+    case $_fpid in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$_fpid" -gt 1 ] || return 1
+    kill -0 "$_fpid" 2>/dev/null || return 1
+    _fcmd=$(cat "/proc/$_fpid/cmdline" 2>/dev/null | tr '\0' ' ')
+    [ -n "$_fcmd" ] || return 1
+    case $_fcmd in
+        node\ *|*/node\ *) ;;
+        *) return 1 ;;
+    esac
+    case $_fcmd in
+        *\ dist/http/server.js\ *|*\ dist/http/server.js|\
+*\ */dist/http/server.js\ *|*\ */dist/http/server.js) ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
 read_live_pid() {
     pid=
     [ -f "$COUNCIL_PIDFILE" ] || return 1
-    pid=$(cat "$COUNCIL_PIDFILE") || return 1
-    case $pid in
-        ''|*[!0-9]*) return 1 ;;
-    esac
-    [ "$pid" -gt 1 ] && kill -0 "$pid" 2>/dev/null
+    _recorded=$(cat "$COUNCIL_PIDFILE") || return 1
+    facade_pid_verified "$_recorded" || return 1
+    pid=$_recorded
 }
 
 healthy() {
@@ -138,6 +165,16 @@ if ! healthy; then
     fi
 fi
 
-printf 'last_check=%s\nrestarts=%s\nlast_restart=%s\n' \
-    "$last_check" "$restarts" "$last_restart" > "$STATEFILE"
+# Write the state atomically (tmp file in the same directory, then
+# rename) so a partial write cannot lose the restart history.
+state_tmp=$STATEFILE.tmp.$$
+if ! printf 'last_check=%s\nrestarts=%s\nlast_restart=%s\n' \
+    "$last_check" "$restarts" "$last_restart" > "$state_tmp"; then
+    rm -f "$state_tmp"
+    exit 1
+fi
+if ! mv -f "$state_tmp" "$STATEFILE"; then
+    rm -f "$state_tmp"
+    exit 1
+fi
 exit "$status"
