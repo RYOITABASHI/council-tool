@@ -26,13 +26,26 @@ function unavailableOn(kinds: CliSeatKinds | undefined, kind: SeatKind): boolean
 
 const unavailableNote = 'このホストでは実行できません';
 
+/** How many seats of one kind a meeting may hold at most. */
+const MAX_SEATS_PER_KIND = 5;
+
+/**
+ * The seat_ids for `count` seats of a kind: the base id first (so a single seat keeps the id it
+ * has always had), then lettered suffixes — codex, codex-b, codex-c — so every seat is distinct.
+ */
+function seatIdsFor(base: string, count: number): string[] {
+  return Array.from({ length: count }, (_, index) =>
+    index === 0 ? base : `${base}-${String.fromCharCode('a'.charCodeAt(0) + index)}`);
+}
+
 export default function ComposeScreen() {
   const { colors, ui } = useTheme();
   const [settings, setSettings] = useState<Settings>();
   const [topic, setTopic] = useState('');
-  // The user's explicit choices per kind; untouched kinds follow the default set (which drops kinds
-  // /health reports as unavailable, even when the report arrives after other kinds were toggled).
-  const [toggled, setToggled] = useState<Partial<Record<SeatKind, boolean>>>({});
+  // The user's explicit seat counts per kind; untouched kinds follow the default set (one seat
+  // for each default kind, dropping kinds /health reports as unavailable, even when the report
+  // arrives after other kinds were adjusted).
+  const [seatCounts, setSeatCounts] = useState<Partial<Record<SeatKind, number>>>({});
   const [createdId, setCreatedId] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -76,9 +89,10 @@ export default function ComposeScreen() {
   }
 
   // Kinds this host cannot run are left out of the default set (still selectable, with the note).
-  const selected = presets.filter(({ id }) =>
-    toggled[id] ?? (settings.selectedAgents.includes(id) && !unavailableOn(seatKinds, id))).map(({ id }) => id);
-  const seats = presets.filter(({ id }) => selected.includes(id)).map(({ id, seat_id }) => ({ seat_id, kind: id }));
+  const countFor = (id: SeatKind): number =>
+    seatCounts[id] ?? (settings.selectedAgents.includes(id) && !unavailableOn(seatKinds, id) ? 1 : 0);
+  const seats = presets.flatMap(({ id, seat_id }) =>
+    seatIdsFor(seat_id, countFor(id)).map(seatId => ({ seat_id: seatId, kind: id })));
   const trimmedTopic = topic.trim();
   const canSubmit = !!trimmedTopic && seats.length > 0 && !busy;
   const formLocked = busy || createdId !== undefined;
@@ -117,21 +131,41 @@ export default function ComposeScreen() {
         <View style={ui.card}>
           <Text accessibilityRole="header" style={ui.title}>エージェント席</Text>
           {presets.map(({ id, label, description, seat_id }) => {
-            const checked = selected.includes(id);
+            const count = countFor(id);
+            const active = count > 0;
             const unavailable = unavailableOn(seatKinds, id);
+            const setCount = (next: number) =>
+              setSeatCounts(previous => ({ ...previous, [id]: Math.max(0, Math.min(MAX_SEATS_PER_KIND, next)) }));
             return (
-              <Pressable key={id} accessibilityRole="checkbox" accessibilityState={{ checked, disabled: formLocked }}
-                disabled={formLocked} style={[ui.button, styles.seat, checked && ui.primary]}
-                onPress={() => setToggled(previous => ({ ...previous, [id]: !checked }))}>
+              <View key={id} style={[ui.button, styles.seat, active && ui.primary]}>
                 <View style={styles.seatHeading}>
-                  <Text style={[checked ? ui.primaryText : ui.label, styles.seatLabel]}>{label}</Text>
-                  <Text numberOfLines={1} style={ui.chip}>{seat_id}</Text>
+                  <Text style={[active ? ui.primaryText : ui.label, styles.seatLabel]}>{label}</Text>
+                  {seatIdsFor(seat_id, count).map(seatId => (
+                    <Text key={seatId} numberOfLines={1} style={ui.chip}>{seatId}</Text>
+                  ))}
                 </View>
-                <Text style={[ui.muted, checked && { color: colors.onAccent }]}>{description}</Text>
+                <Text style={[ui.muted, active && { color: colors.onAccent }]}>{description}</Text>
                 {unavailable && (
-                  <Text style={[ui.muted, { color: checked ? colors.onAccent : colors.red }]}>{unavailableNote}</Text>
+                  <Text style={[ui.muted, { color: active ? colors.onAccent : colors.red }]}>{unavailableNote}</Text>
                 )}
-              </Pressable>
+                <View style={styles.stepper}>
+                  <Text style={[ui.label, active && ui.primaryText]}>席数</Text>
+                  <Pressable accessibilityRole="button" accessibilityLabel={`${label}の席を減らす`}
+                    accessibilityState={{ disabled: formLocked || count === 0 }}
+                    disabled={formLocked || count === 0} style={[ui.button, styles.stepButton]}
+                    onPress={() => setCount(count - 1)}>
+                    <Text style={[ui.label, styles.stepGlyph]}>-</Text>
+                  </Pressable>
+                  <Text accessibilityLabel={`${label}の席数 ${count}`}
+                    style={[ui.label, styles.stepCount, active && ui.primaryText]}>{count}</Text>
+                  <Pressable accessibilityRole="button" accessibilityLabel={`${label}の席を増やす`}
+                    accessibilityState={{ disabled: formLocked || count >= MAX_SEATS_PER_KIND }}
+                    disabled={formLocked || count >= MAX_SEATS_PER_KIND} style={[ui.button, styles.stepButton]}
+                    onPress={() => setCount(count + 1)}>
+                    <Text style={[ui.label, styles.stepGlyph]}>+</Text>
+                  </Pressable>
+                </View>
+              </View>
             );
           })}
         </View>
@@ -157,7 +191,11 @@ const styles = StyleSheet.create({
   content: { width: '100%', maxWidth: 560, alignSelf: 'center', padding: 12, gap: 12 },
   topic: { minHeight: 112, paddingVertical: 10 },
   seat: { alignItems: 'flex-start', gap: 2 },
-  seatHeading: { flexDirection: 'row', alignItems: 'center', gap: 8, alignSelf: 'stretch' },
+  stepper: { flexDirection: 'row', alignItems: 'center', gap: 8, alignSelf: 'stretch', marginTop: 4 },
+  stepButton: { minWidth: 44, paddingHorizontal: 0 },
+  stepGlyph: { fontSize: 18, textAlign: 'center' },
+  stepCount: { minWidth: 24, textAlign: 'center' },
+  seatHeading: { flexDirection: 'row', alignItems: 'center', gap: 8, alignSelf: 'stretch', flexWrap: 'wrap' },
   // The label takes the heading row's spare width, so it is never boxed to its exact measured width.
   seatLabel: { flex: 1, minWidth: 0 },
 });
