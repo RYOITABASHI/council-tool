@@ -104,7 +104,7 @@ export function createConfiguredHttpServer(env: NodeJS.ProcessEnv = process.env,
           return sendJson(response, 201, { meeting_id });
         }
       }
-      const route = /^\/meetings\/([^/]+)\/(state|packets|runner|start|resume|mention|approve)$/.exec(path);
+      const route = /^\/meetings\/([^/]+)(?:\/(state|packets|runner|start|resume|mention|approve))?$/.exec(path);
       if (!route) return sendJson(response, 404, { code: 'not_found' });
 
       let meetingId: string;
@@ -116,6 +116,9 @@ export function createConfiguredHttpServer(env: NodeJS.ProcessEnv = process.env,
       if (meetingId.includes('/')) return sendJson(response, 404, { code: 'not_found' });
 
       const action = route[2];
+      if (request.method === 'DELETE' && action === undefined) {
+        return sendJson(response, 200, await runner.deleteMeeting(meetingId));
+      }
       if (request.method === 'GET') {
         if (action === 'state') return sendJson(response, 200, await views.state(meetingId));
         if (action === 'packets') return sendJson(response, 200, await views.packets(meetingId));

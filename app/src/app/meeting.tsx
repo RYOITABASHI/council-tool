@@ -6,7 +6,7 @@ import {
 } from 'react-native';
 import type { NativeScrollEvent, NativeSyntheticEvent, TextInputSelectionChangeEvent } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { describeFacadeError, FacadeError, fetchMeeting, fetchRunner, postApprove, postMention, resumeMeeting } from '../api';
+import { deleteMeeting, describeFacadeError, FacadeError, fetchMeeting, fetchRunner, postApprove, postMention, resumeMeeting } from '../api';
 import { AgendaAnnouncement } from '../components/AgendaAnnouncement';
 import { AttestRow } from '../components/AttestRow';
 import { ChatHeader, HeaderIcon, HeaderPill } from '../components/ChatHeader';
@@ -491,6 +491,7 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
   const phase = state?.meeting_state;
   const terminal = phase === 'APPROVED' || phase === 'REJECTED';
   const canPoll = !fixture && !!state && !terminal;
+  const canDelete = !!connection && !!runner && runner.phase !== 'running';
   const canApprove = !!connection && phase === 'AWAITING_APPROVAL';
   // The facade marks a meeting whose run was cut short (device reboot, host update) as
   // runner 'interrupted'; only the resume route continues it — mentions stay closed meanwhile.
@@ -590,9 +591,13 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
   }, [fixture, meetingId]);
 
   useEffect(() => {
+    let current = true;
     active.current = true;
-    refresh();
+    queueMicrotask(() => {
+      if (current) refresh();
+    });
     return () => {
+      current = false;
       active.current = false;
       firstFocus.current = true;
       inFlight.current = null;
@@ -619,7 +624,7 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
     return () => clearInterval(timer);
   }, [canPoll, focused, refresh]);
 
-  async function write(action: (target: Connection) => Promise<void>) {
+  async function write(action: (target: Connection) => Promise<void>, refreshOnSuccess = true) {
     if (!connection || writing.current || !active.current) return;
     writing.current = true;
     setWriteBusy(true);
@@ -633,6 +638,7 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
         setWriteError('接続設定が変更されました。会議を更新してください');
       } else {
         await action(connection);
+        if (!refreshOnSuccess) return;
       }
       refreshAfterWrite = true;
       // Let any older read finish before starting the post-write refresh.
@@ -646,6 +652,21 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
         if (refreshAfterWrite) refresh(true);
       }
     }
+  }
+
+  function confirmDelete() {
+    if (!canDelete || writing.current) return;
+    Alert.alert('会議を削除', 'この会議と記録を削除しますか？削除すると元に戻せません。', [
+      { text: 'キャンセル', style: 'cancel' },
+      {
+        text: '削除',
+        style: 'destructive',
+        onPress: () => void write(async ({ facadeUrl, token, id }) => {
+          await deleteMeeting(facadeUrl, token, id);
+          if (active.current) router.dismissTo('/');
+        }, false),
+      },
+    ], { cancelable: true });
   }
 
   function confirmApproval(decision: ApproveDecision) {
@@ -801,6 +822,13 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
               {data && (runner?.phase === 'error' || (runner?.phase === 'running' && phase !== 'OPEN')) &&
                 <RunnerIndicator runner={runner} />}
             </View>
+            {canDelete && (
+              <Pressable accessibilityRole="button" accessibilityState={{ disabled: writeBusy }}
+                disabled={writeBusy} onPress={confirmDelete}
+                style={[ui.button, styles.bandButton, { backgroundColor: colors.redBackground }, writeBusy && ui.disabled]}>
+                <Text style={[ui.buttonText, { color: colors.red }]}>会議を削除</Text>
+              </Pressable>
+            )}
             {canApprove && (
               <>
                 {/* What the decision applies to and what each choice does (facts of the facade's approve route). */}

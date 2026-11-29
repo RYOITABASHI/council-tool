@@ -18,13 +18,12 @@ export class FacadeError extends Error {
 
 async function request<T>(
   url: string, token: string, signal: AbortSignal, isValid: (data: unknown) => boolean,
-  body?: object,
+  method: 'GET' | 'POST' | 'DELETE' = 'GET', body?: object,
 ): Promise<T> {
   const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
-  const options: RequestInit = { headers, signal };
+  const options: RequestInit = { headers, signal, method };
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
-    options.method = 'POST';
     options.body = JSON.stringify(body);
   }
 
@@ -120,7 +119,7 @@ async function withDeadline<T>(request: (signal: AbortSignal) => Promise<T>): Pr
 }
 
 function post<T>(url: string, token: string, body: object, isValid: (data: unknown) => boolean): Promise<T> {
-  return withDeadline(signal => request<T>(url, token, signal, isValid, body));
+  return withDeadline(signal => request<T>(url, token, signal, isValid, 'POST', body));
 }
 
 function meetingsUrl(baseUrl: string): string {
@@ -152,6 +151,12 @@ export function createMeeting(baseUrl: string, token: string, body: CreateMeetin
   return post<CreateMeetingResponse>(
     meetingsUrl(baseUrl), token, body, data => isObject(data) && typeof data.meeting_id === 'string',
   );
+}
+
+export async function deleteMeeting(baseUrl: string, token: string, meetingId: string): Promise<void> {
+  await withDeadline(signal => request(
+    meetingUrl(baseUrl, meetingId), token, signal, data => isObject(data) && data.deleted === true, 'DELETE',
+  ));
 }
 
 export async function startMeeting(baseUrl: string, token: string, meetingId: string): Promise<{ phase: string }> {

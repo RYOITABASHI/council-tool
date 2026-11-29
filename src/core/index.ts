@@ -472,6 +472,21 @@ export class Core {
     });
   }
 
+  deleteMeeting(principal: Principal, meetingId: string) {
+    const { id } = this.identity(principal);
+    return this.enqueue(() => {
+      const meeting = this.meetings.get(meetingId);
+      if (!meeting || (meeting.convener !== id && meeting.setup.chair.principal !== id)) fail('not_found');
+      if (this.store) {
+        if (!this.store.deleteMeeting) throw new Error('Council store does not support meeting deletion');
+        ++this.position;
+        this.store.deleteMeeting(meetingId, this.checkpoint(this.clock.now()));
+      }
+      this.meetings.delete(meetingId);
+      return { deleted: true } as const;
+    }, true);
+  }
+
   create_meeting = (p: Principal, a: unknown) =>
     this.run('create_meeting', p, a, (_, args, c) => ({
       ...ok, meeting_id: newMeeting(args.topic, mergeSetup(args), c),

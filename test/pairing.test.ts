@@ -197,7 +197,7 @@ const hasMkfifo = spawnSync('sh', ['-c', 'command -v mkfifo'], { encoding: 'utf8
 test.runIf(hasMkfifo)('a FIFO at the record path neither blocks startup nor arms', async () => {
   const env = await armedEnv();
   await mkdir(join(env.COUNCIL_HOME, PAIRING_RECORD_DIR));
-  execFileSync('mkfifo', [recordPath(env.COUNCIL_HOME)]);
+  execFileSync('mkfifo', [recordPath(env.COUNCIL_HOME)], { stdio: 'inherit' });
   const server = serve(env);
   expect((await call(server, { method: 'GET', path: '/health' })).status).toBe(200);
   expect(await call(server)).toEqual(notFound);
