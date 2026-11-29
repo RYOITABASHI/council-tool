@@ -4,7 +4,7 @@ import { Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-na
 import type { MessageEntry } from '../model';
 import type { DisplayStyle } from '../storage';
 import { MentionText } from './MentionText';
-import { SeatAvatar } from './SeatAvatar';
+import { seatColor, SeatAvatar } from './SeatAvatar';
 import { layoutWasCut, leadLines, mayExceedLines, narrowestPerLine, statementLead } from './statementLead';
 import { bodyLineHeightFor, formatTime, lineHeightFor, useTheme } from './styles';
 
@@ -105,7 +105,7 @@ export function PacketBubble({
         <SeatAvatar seat={speaker} size={38} shape="rounded" />
         <View style={styles.column}>
           <Text style={styles.slackMeta}>
-            <Text style={[styles.slackName, { color: colors.ink }]}>{speaker}</Text>
+            <Text style={[styles.slackName, { color: own ? colors.ink : seatColor(speaker, colors.chatBg) }]}>{speaker}</Text>
             {chair && <Text style={styles.slackTime}>{'  '}<Text style={[styles.tag, { backgroundColor: colors.pale, color: colors.ink }]}>{` ${chairTag} `}</Text></Text>}
             {!!toLabel && <Text style={[styles.slackTime, { color: colors.mention }]}>{'  '}{toLabel}</Text>}
             {!!time && <Text style={[styles.slackTime, { color: colors.meta }]}>{'  '}{time}</Text>}

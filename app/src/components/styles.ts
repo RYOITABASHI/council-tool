@@ -32,15 +32,15 @@ const lineLight = {
   blue: '#21538A',
   violet: '#654386',
   // Chat surfaces
-  chatBg: '#FFFFFF',
+  chatBg: '#DCE7F6',
   /** Other speakers' bubbles (line) and the bubble text colour on them. */
-  bubble: '#EFEFEF',
+  bubble: '#FFFFFF',
   bubbleInk: '#111111',
   /** The owner's own bubbles (line): pale green with dark text. */
   ownBubble: '#A9E88F',
   ownInk: '#0B0B0B',
   /** Small out-of-bubble metadata: time, 既読, speaker names. */
-  meta: '#7A7A7A',
+  meta: '#555F6E',
   /** Centered round / date pill. */
   pill: '#E6E6E6',
   pillInk: '#3A3A3A',
@@ -75,7 +75,7 @@ const lineDark: typeof lineLight = {
   redBackground: '#44262B',
   blue: '#9CC9FF',
   violet: '#D7BAF7',
-  chatBg: '#121212',
+  chatBg: '#1A232F',
   bubble: '#2E2E2E',
   bubbleInk: '#FFFFFF',
   ownBubble: '#A9E88F',

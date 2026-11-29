@@ -6,13 +6,13 @@ import {
 } from 'react-native';
 import type { NativeScrollEvent, NativeSyntheticEvent, TextInputSelectionChangeEvent } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { describeFacadeError, FacadeError, fetchMeeting, fetchRunner, postApprove, postMention, resumeMeeting } from '../api';
+import { deleteMeeting, describeFacadeError, FacadeError, fetchMeeting, fetchRunner, postApprove, postMention, resumeMeeting } from '../api';
 import { AgendaAnnouncement } from '../components/AgendaAnnouncement';
 import { AttestRow } from '../components/AttestRow';
 import { ChatHeader, HeaderIcon, HeaderPill } from '../components/ChatHeader';
 import { GateCard } from '../components/GateCard';
 import { addresseeLabel, isChairNote, isOwnPost, PacketBubble } from '../components/PacketBubble';
-import { RoundHeader } from '../components/RoundHeader';
+import { RoundHeader, roundPurpose } from '../components/RoundHeader';
 import { SeatAvatar, SeatRosterProvider } from '../components/SeatAvatar';
 import { StateBanner } from '../components/StateBanner';
 import { SynthesisCard } from '../components/SynthesisCard';
@@ -21,7 +21,7 @@ import { lineHeightFor, ThemeStyleProvider, useTheme } from '../components/style
 import { loadFixtureMeeting } from '../fixtures';
 import { buildTimeline, receptionRowsForRound, supersededInfo, topicOf } from '../model';
 import type { TimelineItem } from '../model';
-import { loadSettings, saveSettings } from '../storage';
+import { loadSettings, markMeetingSeen, saveSettings } from '../storage';
 import type { DisplayStyle } from '../storage';
 import { isPacketKind } from '../types';
 import type { ApproveDecision, GetPacketsResponse, MeetingData, PacketEntry, Round, RoundState, RunnerState } from '../types';
@@ -51,8 +51,7 @@ function makeSections(items: ListItem[]): MeetingSection[] {
       section = { key: item.round, header: item, data: [] };
       sections.push(section);
     } else if (item.type === 'timeout') {
-      // The timeout notice closes the rounds; notes sent after it follow as top-level posts, so the
-      // last of them stays right above the synthesis card.
+      // The timeout notice closes the rounds; notes sent after it follow as top-level posts.
       section = { key: 'timeout', data: [item] };
       sections.push(section);
     } else {
@@ -148,19 +147,18 @@ function MeetingContent({ data, displayStyle, refreshing, refresh, openPacket, f
   const pinned = useRef(true);
   const [atEnd, setAtEnd] = useState(true);
   const seatIds = useMemo(() => state.seats.map(seat => seat.seat_id), [state.seats]);
-  const { items, synthesis, sections, versions } = useMemo(() => {
+  const { items, sections, versions } = useMemo(() => {
     const timeline = buildTimeline(state, packets);
     const items = timeline.filter((item): item is ListItem => item.type !== 'synthesis' && item.type !== 'agenda');
     return {
       items,
-      synthesis: timeline.find(item => item.type === 'synthesis'),
       sections: makeSections(items),
       versions: supersededInfo(packets),
     };
   }, [state, packets]);
 
   function roundHeader(round: Round, phase: RoundState['phase']) {
-    return <RoundHeader round={round} phase={phase} rows={receptionRowsForRound(state, round)} variant={displayStyle} />;
+    return <RoundHeader round={round} phase={phase} rows={receptionRowsForRound(state, round)} />;
   }
 
   function renderContent(item: ListItem, reply: boolean, groupStart = true) {
@@ -193,7 +191,10 @@ function MeetingContent({ data, displayStyle, refreshing, refresh, openPacket, f
 
   // Slack threads: the round's first post is the parent; later posts hang off a left rail as replies.
   function renderThreadItem({ item, index, section }: { item: ListItem; index: number; section: MeetingSection }) {
-    if (!section.header || index === 0) return <View style={styles.threadItem}>{renderContent(item, false)}</View>;
+    const gatePass = item.type === 'gate' && item.entry.packet.body.result === 'pass';
+    if (!section.header || index === 0 || gatePass) {
+      return <View style={styles.threadItem}>{renderContent(item, false)}</View>;
+    }
     return (
       <View style={[styles.reply, { borderLeftColor: colors.rail }]}>
         {renderContent(item, true)}
@@ -244,7 +245,7 @@ function MeetingContent({ data, displayStyle, refreshing, refresh, openPacket, f
 
   // Put the sent post at the top of the viewport (with a small margin); the scroll view stops at the
   // end on its own, so when little follows the post this is simply the end, and when a lot follows
-  // (a tall synthesis card, many posts in the same update, later polling growth) the post stays in view.
+  // (many posts in the same update or later polling growth) the post stays in view.
   // Until a refresh brings the post (and it can be identified), do not scroll at all: the view stays
   // where it is — also when content grows meanwhile, since growth while revealing routes here rather
   // than to the end — and the sentKey effect anchors on the post once it is found.
@@ -373,11 +374,6 @@ function MeetingContent({ data, displayStyle, refreshing, refresh, openPacket, f
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sentKey]);
 
-  const footer = (
-    <View style={styles.footer}>
-      {synthesis && <SynthesisCard entry={synthesis.entry} onPress={() => openPacket(synthesis.entry.packet.header.packet_id)} />}
-    </View>
-  );
   const listProps = {
     style: { backgroundColor: colors.chatBg },
     contentContainerStyle: [styles.list, displayStyle === 'slack' && styles.threadList],
@@ -390,7 +386,6 @@ function MeetingContent({ data, displayStyle, refreshing, refresh, openPacket, f
     ListHeaderComponent: packets.new_packets.length === 0
       ? <Text style={[ui.muted, styles.message]}>まだ発言がありません</Text>
       : undefined,
-    ListFooterComponent: footer,
     onScroll,
     onScrollBeginDrag,
     scrollEventThrottle: 64,
@@ -458,7 +453,7 @@ function RunnerIndicator({ runner }: { runner?: RunnerState }) {
   );
 }
 
-function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: string }) {
+function MeetingView({ fixture, meetingId, updatedAt }: { fixture: boolean; meetingId?: string; updatedAt?: string }) {
   const [displayStyle, setDisplayStyle] = useState<DisplayStyle>('line');
   // The meeting draws in its display style's colour system (line: LINE's neutral dark, thread: Slack's
   // blue-tinted dark); the provider below hands the same palette to every component inside.
@@ -488,10 +483,39 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
 
   const { data, runner, connection } = meeting ?? {};
   const state = data?.state;
+  const packets = data?.packets;
+  const listedAt = updatedAt ? Date.parse(updatedAt) : NaN;
+  let seenAt = Number.isFinite(listedAt) ? listedAt : -Infinity;
+  for (const entry of packets?.new_packets ?? []) {
+    const at = Date.parse(entry.packet.header.created_at);
+    if (at > seenAt) seenAt = at;
+  }
+  const seenFacadeUrl = connection?.facadeUrl;
+  const seenMeetingId = connection?.id;
+  useEffect(() => {
+    if (focused && seenFacadeUrl && seenMeetingId && Number.isFinite(seenAt)) {
+      void markMeetingSeen(seenFacadeUrl, seenMeetingId, seenAt).catch(() => undefined);
+    }
+  }, [focused, seenAt, seenFacadeUrl, seenMeetingId]);
+
+  const synthesis = packets?.new_packets.find((entry): entry is PacketEntry<'synthesis'> =>
+    isPacketKind(entry, 'synthesis') && entry.packet_state.version === 'current');
   const phase = state?.meeting_state;
   const terminal = phase === 'APPROVED' || phase === 'REJECTED';
+  const openRound = state?.round_states.findLast(round => round.phase === 'open');
+  const waitingSeats = state && openRound
+    ? receptionRowsForRound(state, openRound.round).filter(row => row.state === 'pending').map(row => row.seat_id)
+    : [];
+  const waiting = waitingSeats.join('、');
+  const progress = openRound && `${openRound.round} ${roundPurpose(openRound.round)}${waiting ? ` ・ 回答待ち ${waiting}` : ''}`;
+  const typing = phase === 'OPEN' && runner?.phase === 'running' && waiting
+    ? `${waiting} が入力中…`
+    : undefined;
   const canPoll = !fixture && !!state && !terminal;
+  const canDelete = !!connection && !!runner && runner.phase !== 'running';
   const canApprove = !!connection && phase === 'AWAITING_APPROVAL';
+  const showRunnerStatus = !!data && (runner?.phase === 'error' || (runner?.phase === 'running' && phase !== 'OPEN'));
+  const showMeetingStatus = !!data && (!progress || phase !== 'OPEN');
   // The facade marks a meeting whose run was cut short (device reboot, host update) as
   // runner 'interrupted'; only the resume route continues it — mentions stay closed meanwhile.
   const canResume = !!connection && !terminal && runner?.phase === 'interrupted';
@@ -590,9 +614,13 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
   }, [fixture, meetingId]);
 
   useEffect(() => {
+    let current = true;
     active.current = true;
-    refresh();
+    queueMicrotask(() => {
+      if (current) refresh();
+    });
     return () => {
+      current = false;
       active.current = false;
       firstFocus.current = true;
       inFlight.current = null;
@@ -619,7 +647,7 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
     return () => clearInterval(timer);
   }, [canPoll, focused, refresh]);
 
-  async function write(action: (target: Connection) => Promise<void>) {
+  async function write(action: (target: Connection) => Promise<void>, refreshOnSuccess = true) {
     if (!connection || writing.current || !active.current) return;
     writing.current = true;
     setWriteBusy(true);
@@ -633,6 +661,7 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
         setWriteError('接続設定が変更されました。会議を更新してください');
       } else {
         await action(connection);
+        if (!refreshOnSuccess) return;
       }
       refreshAfterWrite = true;
       // Let any older read finish before starting the post-write refresh.
@@ -646,6 +675,21 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
         if (refreshAfterWrite) refresh(true);
       }
     }
+  }
+
+  function confirmDelete() {
+    if (!canDelete || writing.current) return;
+    Alert.alert('会議を削除', 'この会議と記録を削除しますか？削除すると元に戻せません。', [
+      { text: 'キャンセル', style: 'cancel' },
+      {
+        text: '削除',
+        style: 'destructive',
+        onPress: () => void write(async ({ facadeUrl, token, id }) => {
+          await deleteMeeting(facadeUrl, token, id);
+          if (active.current) router.dismissTo('/');
+        }, false),
+      },
+    ], { cancelable: true });
   }
 
   function confirmApproval(decision: ApproveDecision) {
@@ -777,6 +821,31 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
         <HeaderIcon glyph="↻" label="更新" disabled={refreshDisabled} onPress={update} />
       </ChatHeader>
       {agenda && <AgendaAnnouncement entry={agenda} />}
+      {(synthesis || canApprove) && (
+        <View style={styles.pinnedResult}>
+          {synthesis && <SynthesisCard entry={synthesis}
+            onPress={() => openPacket(synthesis.packet.header.packet_id)} />}
+          {canApprove && (
+            <>
+              {/* What the decision applies to and what each choice does (facts of the facade's approve route). */}
+              <Text style={ui.muted}>承認の対象は直前の統合案です。</Text>
+              <Text style={ui.muted}>承認：会議は完了として終了 ／ 却下：会議は却下として終了（再議論にはなりません）</Text>
+              <View style={styles.controls}>
+                <Pressable accessibilityRole="button" accessibilityHint="直前の統合案を承認し、会議を完了として終了します"
+                  disabled={writeBusy} onPress={() => confirmApproval('approve')}
+                  style={[ui.button, ui.primary, styles.bandButton, writeBusy && ui.disabled]}>
+                  <Text style={[ui.primaryText, ui.buttonText]}>{approvalLabels.approve}</Text>
+                </Pressable>
+                <Pressable accessibilityRole="button" accessibilityHint="直前の統合案を却下し、会議を却下として終了します"
+                  disabled={writeBusy} onPress={() => confirmApproval('reject')}
+                  style={[ui.button, styles.bandButton, { backgroundColor: colors.redBackground }, writeBusy && ui.disabled]}>
+                  <Text style={[ui.label, ui.buttonText, { color: colors.red }]}>{approvalLabels.reject}</Text>
+                </Pressable>
+              </View>
+            </>
+          )}
+        </View>
+      )}
       {error && (
         <View style={styles.status}>
           <Text accessibilityLiveRegion="polite" style={errorStyle}>{error}</Text>
@@ -794,31 +863,20 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
       {/* Line: LINE's bar in the chat background. Thread: Slack's sheet, rounded only on top. */}
       <SafeAreaView edges={['bottom']} style={[styles.composer, { backgroundColor: colors.composerBar },
         thread && [styles.sheet, { borderColor: colors.border }]]}>
-        {(data || saveFailed) && (
+        {(showMeetingStatus || showRunnerStatus || canDelete || canResume || saveFailed) && (
           <View style={[styles.band, { borderBottomColor: colors.border }]}>
-            <View style={styles.bandRow}>
-              {data && <StateBanner state={data.state.meeting_state} canApprove={canApprove} />}
-              {data && (runner?.phase === 'error' || (runner?.phase === 'running' && phase !== 'OPEN')) &&
-                <RunnerIndicator runner={runner} />}
-            </View>
-            {canApprove && (
-              <>
-                {/* What the decision applies to and what each choice does (facts of the facade's approve route). */}
-                <Text style={ui.muted}>承認の対象は直前の統合案です。</Text>
-                <Text style={ui.muted}>承認：会議は完了として終了 ／ 却下：会議は却下として終了（再議論にはなりません）</Text>
-                <View style={styles.controls}>
-                  <Pressable accessibilityRole="button" accessibilityHint="直前の統合案を承認し、会議を完了として終了します"
-                    disabled={writeBusy} onPress={() => confirmApproval('approve')}
-                    style={[ui.button, ui.primary, styles.bandButton, writeBusy && ui.disabled]}>
-                    <Text style={[ui.primaryText, ui.buttonText]}>{approvalLabels.approve}</Text>
-                  </Pressable>
-                  <Pressable accessibilityRole="button" accessibilityHint="直前の統合案を却下し、会議を却下として終了します"
-                    disabled={writeBusy} onPress={() => confirmApproval('reject')}
-                    style={[ui.button, styles.bandButton, { backgroundColor: colors.redBackground }, writeBusy && ui.disabled]}>
-                    <Text style={[ui.label, ui.buttonText, { color: colors.red }]}>{approvalLabels.reject}</Text>
-                  </Pressable>
-                </View>
-              </>
+            {(showMeetingStatus || showRunnerStatus) && (
+              <View style={styles.bandRow}>
+                {showMeetingStatus && <StateBanner state={data.state.meeting_state} canApprove={canApprove} />}
+                {showRunnerStatus && <RunnerIndicator runner={runner} />}
+              </View>
+            )}
+            {canDelete && (
+              <Pressable accessibilityRole="button" accessibilityState={{ disabled: writeBusy }}
+                disabled={writeBusy} onPress={confirmDelete}
+                style={[ui.button, styles.bandButton, { backgroundColor: colors.redBackground }, writeBusy && ui.disabled]}>
+                <Text style={[ui.buttonText, { color: colors.red }]}>会議を削除</Text>
+              </Pressable>
             )}
             {canResume && (
               <>
@@ -838,6 +896,8 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
           </View>
         )}
         <View style={styles.composerContent}>
+          {progress && <Text numberOfLines={1} style={[ui.muted, styles.composerStatus]}>{progress}</Text>}
+          {typing && <Text numberOfLines={1} style={[ui.muted, styles.composerStatus, styles.typing]}>{typing}</Text>}
           {menu && (
             <View accessibilityRole="menu"
               style={[styles.popup, { backgroundColor: colors.surface, borderColor: colors.border }]}>
@@ -925,8 +985,9 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
 }
 
 export default function MeetingScreen() {
-  const { source, meetingId } = useLocalSearchParams<{ source?: string; meetingId?: string }>();
-  return <MeetingView key={JSON.stringify([source, meetingId])} fixture={source === 'fixture'} meetingId={meetingId} />;
+  const { source, meetingId, updatedAt } = useLocalSearchParams<{ source?: string; meetingId?: string; updatedAt?: string }>();
+  return <MeetingView key={JSON.stringify([source, meetingId])}
+    fixture={source === 'fixture'} meetingId={meetingId} updatedAt={updatedAt} />;
 }
 
 const styles = StyleSheet.create({
@@ -942,10 +1003,14 @@ const styles = StyleSheet.create({
   groupNext: { paddingTop: 4 },
   threadItem: { paddingTop: 4 },
   reply: { marginLeft: 22, borderLeftWidth: 2, paddingLeft: 10, paddingVertical: 2 },
-  footer: { gap: 8, marginTop: 8 },
   message: { alignSelf: 'center', textAlign: 'center', marginVertical: 8 },
   status: { padding: 14, gap: 8, alignItems: 'center' },
   error: { textAlign: 'center' },
+  pinnedResult: {
+    width: '100%', maxWidth: 800, alignSelf: 'center', paddingHorizontal: 12, paddingVertical: 4, gap: 4,
+  },
+  composerStatus: { fontSize: 12, paddingHorizontal: 8 },
+  typing: { fontStyle: 'italic' },
   composer: {},
   sheet: {
     borderTopLeftRadius: 16, borderTopRightRadius: 16, borderTopWidth: StyleSheet.hairlineWidth,

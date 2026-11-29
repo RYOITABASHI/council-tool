@@ -104,7 +104,7 @@ export function buildTimeline(state: GetStateResponse, packets: GetPacketsRespon
   // last body item that is not later than it, so everything earlier than a note is shown above it even
   // if the body itself is not strictly in time order. Body items with an unparseable time are not used
   // as anchors. The rounds' own order is left untouched. Notes later than every body item come last,
-  // after the timeout notice, i.e. right before the synthesis card.
+  // after the timeout notice.
   const ordered = notes
     .map((entry, index) => ({ entry, index, at: timeOf(entry.packet.header.created_at) }))
     .sort((a, b) => a.at - b.at || a.index - b.index);

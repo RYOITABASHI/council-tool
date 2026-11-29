@@ -141,13 +141,27 @@ function shade(hex: string, tier: number): string {
  * codex-m) share a hue but are drawn in different shade tiers, so the first 48 siblings of a
  * family all get different colours (four cycles; the tiers repeat after that).
  */
-export function seatColor(seat: string): string {
+export function seatColor(seat: string, background?: string): string {
   const { stem, separator, suffix } = splitSeat(seat);
   const ordinal = suffix === undefined ? 0 : suffixOrdinal(suffix);
   // The separator is part of the family key, so codex-1 and codex_1 (distinct IDs that share
   // initials) are hashed as different families instead of being forced onto the same colour.
   const index = (hash(stem.toLowerCase() + separator) + ordinal * siblingStep) % seatPalette.length;
-  return shade(seatPalette[index], Math.floor(ordinal / seatPalette.length));
+  const fill = shade(seatPalette[index], Math.floor(ordinal / seatPalette.length));
+  if (!background) return fill;
+
+  const backgroundContrast = contrastWithWhite(hexToRgb(background));
+  const [hue, saturation, lightness] = rgbToHsl(hexToRgb(fill));
+  const step = backgroundContrast >= 4.5 ? 0.04 : -0.04;
+  let target = lightness;
+  let rgb = hexToRgb(fill);
+  let contrast = contrastWithWhite(rgb);
+  while (Math.max(contrast / backgroundContrast, backgroundContrast / contrast) < 4.5 && target > 0 && target < 1) {
+    target = Math.max(0, Math.min(1, target + step));
+    rgb = hslToRgb([hue, saturation, target]);
+    contrast = contrastWithWhite(rgb);
+  }
+  return rgbToHex(rgb);
 }
 
 /** Initials: the first character of the stem, upper-cased, plus the suffix if any (codex-a → Ca). */
