@@ -1,9 +1,12 @@
 import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
+import { useEffect } from 'react';
+import { initializeInternalHost } from '../../modules/council-host';
 import { useThemeColors } from '../components/styles';
 
 export default function RootLayout() {
   const colors = useThemeColors();
+  useEffect(() => { void initializeInternalHost(); }, []);
   return (
     <>
       <StatusBar style="auto" />

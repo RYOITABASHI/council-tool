@@ -5,7 +5,7 @@ import {
   Text, TextInput, View,
 } from 'react-native';
 import { useTheme } from '../components/styles';
-import { AGENT_PRESETS, displayStyles, loadSettings, saveSettings } from '../storage';
+import { AGENT_PRESETS, displayStyles, loadSavedSettings, loadSettings, saveSettings } from '../storage';
 import type { Settings } from '../storage';
 
 const saveError = '設定を保存できませんでした。もう一度お試しください';
@@ -19,7 +19,7 @@ export default function SettingsScreen() {
 
   useEffect(() => {
     let active = true;
-    void loadSettings().then(value => { if (active) setSettings(value); });
+    void loadSavedSettings().then(value => { if (active) setSettings(value); });
     return () => {
       active = false;
       clearTimeout(feedbackTimer.current);
@@ -51,7 +51,7 @@ export default function SettingsScreen() {
       await saveSettings(patch);
       edit(patch);
       if (open) {
-        const source = connection.facadeUrl ? 'facade' : 'fixture';
+        const source = (await loadSettings()).facadeUrl ? 'facade' : 'fixture';
         router.push({ pathname: '/meeting', params: { source, meetingId } });
       } else {
         setFeedback('保存しました');

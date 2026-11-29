@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { getInternalConnection } from '../modules/council-host';
 import type { SeatKind } from './types';
 
 export type DisplayStyle = 'line' | 'slack';
@@ -50,13 +51,18 @@ async function readSettings(): Promise<Settings> {
   }
 }
 
-export async function loadSettings(): Promise<Settings> {
+export async function loadSavedSettings(): Promise<Settings> {
   try {
     await pendingWrite;
     return await readSettings();
   } catch {
     return defaultSettings();
   }
+}
+
+export async function loadSettings(): Promise<Settings> {
+  const [saved, internal] = await Promise.all([loadSavedSettings(), getInternalConnection()]);
+  return internal ? { ...saved, ...internal } : saved;
 }
 
 let pendingWrite: Promise<void> = Promise.resolve();
