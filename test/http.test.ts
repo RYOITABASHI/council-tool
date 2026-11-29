@@ -1,5 +1,5 @@
 import { guardStoreLinks, installXattrTestTransport } from './store-test-platform.js';
-import { mkdtemp, readFile, rename, rm } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rename, rm } from 'node:fs/promises';
 import { request } from 'node:http';
 import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -285,6 +285,30 @@ test.each(['api', 'local'])('refuses %s seats with the pinned error', async kind
     .toEqual({ status: 422, body: { code: 'seat_kind_unavailable' } });
 });
 
+test('requires authentication to delete and returns not found for an unknown meeting', async () => {
+  const path = await createMeeting();
+  expect(await getResponse(path, undefined, 'DELETE')).toEqual({ status: 401, body: { code: 'unauthorized' } });
+  expect((await get(`${path}/state`)).status).toBe(200);
+  expect(await getResponse(`/meetings/${unknownMeeting}`, authorization, 'DELETE'))
+    .toEqual({ status: 404, body: { code: 'not_found' } });
+});
+
+test.each(['idle', 'interrupted'])('deletes a meeting with runner phase %s', async phase => {
+  const path = await createMeeting();
+  const meeting_id = path.split('/').at(-1)!;
+  if (phase === 'interrupted') {
+    const core = createCore({ home, isHuman: id => id === principal });
+    try {
+      await core.open_round(principal, { meeting_id, round: 'R0' });
+    } finally {
+      core.close();
+    }
+  }
+  expect((await get(`${path}/runner`)).body).toMatchObject({ phase });
+  expect(await getResponse(path, authorization, 'DELETE')).toEqual({ status: 200, body: { deleted: true } });
+  expect((await get(`${path}/state`)).status).toBe(404);
+});
+
 test.each([['approve', 'APPROVED'], ['reject', 'REJECTED']])('can %s a pre-existing AWAITING_APPROVAL meeting', async (decision, state) => {
   const core = createCore({ home, isHuman: id => id === principal });
   let meeting_id: string;
@@ -306,6 +330,14 @@ test.each([['approve', 'APPROVED'], ['reject', 'REJECTED']])('can %s a pre-exist
   expect((await get(`${path}/runner`)).body).toMatchObject({ phase: 'awaiting_approval' });
   expect(await post(`${path}/approve`, { decision })).toEqual({ status: 200, body: { meeting_state: state } });
   expect((await get(`${path}/runner`)).body).toMatchObject({ phase: 'done' });
+  expect(await getResponse(path, authorization, 'DELETE')).toEqual({ status: 200, body: { deleted: true } });
+  const listed = await getResponse<{ meeting_id: string }[]>('/meetings', authorization);
+  expect(listed.status).toBe(200);
+  expect(listed.body).not.toContainEqual(expect.objectContaining({ meeting_id }));
+  expect((await get(`${path}/state`)).status).toBe(404);
+  await expect(access(join(home, meeting_id))).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await getResponse(path, authorization, 'DELETE')).toEqual({ status: 404, body: { code: 'not_found' } });
+
 });
 
 test('rejects a mention while a round is open even without a host runner', async () => {
@@ -339,6 +371,8 @@ test('starts single-flight and records a directed round and superseding synthesi
       { status: 202, body: { runner: { phase: 'running' } } },
       { status: 409, body: { code: 'runner_active' } },
     ]));
+    expect(await getResponse(path, authorization, 'DELETE'))
+      .toEqual({ status: 409, body: { code: 'runner_active' } });
     expect((await get(`${path}/state`)).body).toMatchObject({ meeting_state: 'OPEN' });
     expect(await getResponse(`${path}/resume`, authorization, 'POST'))
       .toEqual({ status: 409, body: { code: 'runner_active' } });

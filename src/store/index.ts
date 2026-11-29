@@ -1,5 +1,5 @@
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync,
-  renameSync, statSync, unlinkSync } from 'node:fs';
+  renameSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -17,7 +17,7 @@ import { mergeSetup, record, validate } from '../core/validation.js';
 import { inputPacketAllowed } from '../core/views.js';
 import { bodySha, packetSha } from '../packet/index.js';
 import type { PacketHashInput } from '../packet/index.js';
-import { contentDigest, copyExclusive, descriptorPath, identityAt, identityNonce, ManifestFile, openRegular,
+import { contentDigest, copyExclusive, descriptorPath, entryName, identityAt, identityNonce, ManifestFile, openRegular,
   probeLinkCapability, revisionGeneration, sameEntry, sameIdentity, stageFile, StoreFiles } from './files.js';
 import { legacyPositionsFit } from './legacy-positions.js';
 import type { LegacyPositionCursor, LegacyPositionHistory, LegacyPositionStep } from './legacy-positions.js';
@@ -47,6 +47,7 @@ export interface Store {
    * A store that opens a shared backend here must validate the epoch before locking.
    */
   commit(changed: readonly Meeting[], checkpoint: Checkpoint): void;
+  deleteMeeting?(id: string, checkpoint: Checkpoint): void;
 }
 
 export function requireClockEpoch(epoch: unknown): asserts epoch is string {
@@ -85,6 +86,7 @@ type Manifest = {
   presence?: string;
   generation?: number;
   revisionDigests?: Record<string, string>;
+  deletedMeeting?: string;
   proofScheme?: 'sealed';
 };
 type CommittedManifest = Manifest & { presence: string; generation: number };
@@ -980,6 +982,9 @@ function parseManifest(bytes: string | undefined): Manifest | undefined {
   if (!manifest.meetings || typeof manifest.meetings !== 'object' || Array.isArray(manifest.meetings) ||
       Object.values(manifest.meetings).some(revision => typeof revision !== 'string') ||
       (manifest.presence !== undefined && typeof manifest.presence !== 'string') ||
+      (manifest.deletedMeeting !== undefined &&
+        (typeof manifest.deletedMeeting !== 'string' || !manifest.generation ||
+          Object.hasOwn(manifest.meetings, manifest.deletedMeeting))) ||
       (manifest.proofScheme !== undefined && (manifest.proofScheme !== 'sealed' || manifest.generation === undefined)) ||
       (manifest.revisionDigests !== undefined &&
         (!manifest.revisionDigests || typeof manifest.revisionDigests !== 'object' || Array.isArray(manifest.revisionDigests) ||
@@ -1720,7 +1725,7 @@ export class FileStore implements Store {
       }
       if (prior && committed) {
         checkCheckpointOrder(prior.checkpoint, committed.checkpoint);
-        if (Object.keys(prior.meetings).some(id => !Object.hasOwn(committed.meetings, id))) {
+        if (Object.keys(prior.meetings).some(id => id !== committed.deletedMeeting && !Object.hasOwn(committed.meetings, id))) {
           throw new Error('Council store manifest checkpoint dropped a committed meeting');
         }
       }
@@ -1762,6 +1767,9 @@ export class FileStore implements Store {
         presence.checkBinding(directory, this.key, durable?.record.presence);
         files.ensureCheckpointArtifacts(generation, published, checkRecoveryAuthority);
         if (committed?.revisionDigests) this.publishRevisions(committed, files, checkRecoveryAuthority);
+        if (committed?.deletedMeeting !== undefined) {
+          this.removeMeetingDirectory(committed.deletedMeeting, files, generation, checkRecoveryAuthority);
+        }
       }
       return work(state);
     } finally {
@@ -2003,11 +2011,36 @@ export class FileStore implements Store {
   }
 
   commit(changed: readonly Meeting[], checkpoint: Checkpoint): void {
+    this.publishChanges(changed, checkpoint);
+  }
+
+  deleteMeeting(id: string, checkpoint: Checkpoint): void {
+    this.publishChanges([], checkpoint, id);
+  }
+
+  private removeMeetingDirectory(id: string, files: StoreFiles, generation: number, authorize: () => void): void {
+    const path = join(files.root.path, entryName(id));
+    const directory = identityAt(path);
+    if (!directory) return;
+    const previous = generation > 1 ? parseManifest(files.readCheckpoint(generation - 1)) : undefined;
+    if (!directory.isDirectory() || !previous || !Object.hasOwn(previous.meetings, id)) {
+      throw new Error('Invalid council store meeting directory for deletion');
+    }
+    authorize();
+    if (!sameIdentity(directory, identityAt(path))) throw new Error('Council store meeting directory changed');
+    rmSync(path, { recursive: true });
+    fsyncSync(files.root.fd);
+    for (const key of files.dependencies.keys()) {
+      if (key === id || key.startsWith(id + '/')) files.dependencies.delete(key);
+    }
+  }
+
+  private publishChanges(changed: readonly Meeting[], checkpoint: Checkpoint, deletedMeeting?: string): void {
     this.validateEpoch();
     matchClockEpoch(this.clock.epoch, checkpoint.epoch);
     validateCheckpoint(checkpoint);
     const transaction = this.active;
-    if (!transaction) return this.transaction(() => this.commit(changed, checkpoint));
+    if (!transaction) return this.transaction(() => this.publishChanges(changed, checkpoint, deletedMeeting));
     const { files, fd, manifestFile } = transaction;
     this.checkTransaction(transaction);
     if (this.changedSinceLoad(transaction.snapshot)) throw new Error('Council store revision changed since load');
@@ -2027,6 +2060,12 @@ export class FileStore implements Store {
     const committed = transaction.snapshot?.manifest;
     const meetings = { ...committed?.meetings };
     const revisionDigests = { ...committed?.revisionDigests };
+    if (deletedMeeting !== undefined) {
+      if (!Object.hasOwn(meetings, deletedMeeting)) throw { code: 'not_found' };
+      entryName(deletedMeeting);
+      delete meetings[deletedMeeting];
+      delete revisionDigests[deletedMeeting];
+    }
     for (const meeting of changed) {
       files.inDirectory(files.root, meeting.id, dir => {
         const committedRevision = committed?.meetings[meeting.id];
@@ -2074,7 +2113,12 @@ export class FileStore implements Store {
     }
     const presence = transaction.durable!.record.presence.token;
     this.publishManifest(transaction, { checkpoint, meetings, presence, generation,
-      ...(Object.keys(revisionDigests).length ? { revisionDigests } : {}) }, priorFiles);
+      ...(Object.keys(revisionDigests).length ? { revisionDigests } : {}),
+      ...(deletedMeeting === undefined ? {} : { deletedMeeting }) }, priorFiles);
+    // The checkpoint commits the deletion first so recovery can finish removing the directory.
+    if (deletedMeeting !== undefined) {
+      this.removeMeetingDirectory(deletedMeeting, files, generation, () => this.checkTransaction(transaction));
+    }
     this.recordLoad(transaction.snapshot, files);
   }
 

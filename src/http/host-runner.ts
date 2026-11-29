@@ -62,6 +62,7 @@ export function continuation(state: RunnerSnapshot) {
 
 export class HostRunner {
   private readonly active = new Set<string>();
+  private readonly deleting = new Set<string>();
   private readonly states = new Map<string, RunnerState>();
   private readonly lastErrors = new Map<string, string>();
 
@@ -79,6 +80,21 @@ export class HostRunner {
   async status(meeting_id: string) {
     const state = await this.getCore().get_state(this.principal, { meeting_id });
     return this.classify(meeting_id, state);
+  }
+
+  async deleteMeeting(meeting_id: string) {
+    // Reserve the ID before waiting on the core so no runner can launch during deletion.
+    if (this.active.has(meeting_id)) throw { code: 'runner_active' };
+    if (this.deleting.has(meeting_id)) throw { code: 'not_found' };
+    this.deleting.add(meeting_id);
+    try {
+      const result = await this.getCore().deleteMeeting(this.principal, meeting_id);
+      this.states.delete(meeting_id);
+      this.lastErrors.delete(meeting_id);
+      return result;
+    } finally {
+      this.deleting.delete(meeting_id);
+    }
   }
 
   async reconcile(meetingIds: Iterable<string>) {
@@ -152,6 +168,7 @@ export class HostRunner {
 
   private async launch(meeting_id: string, prepare: () => Promise<() => Promise<void>>) {
     if (this.active.has(meeting_id)) throw { code: 'runner_active' };
+    if (this.deleting.has(meeting_id)) throw { code: 'not_found' };
     this.active.add(meeting_id);
     try {
       const run = await prepare();
