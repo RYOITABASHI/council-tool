@@ -1,0 +1,5 @@
+Added authenticated `GET /meetings`. It returns read-only summaries from `COUNCIL_HOME`, sorted by latest activity, and skips unreadable meetings. The facade opens the core on the first state or packets request so a damaged meeting cannot block the list at startup.
+
+`npm run build` passed. All **280 tests** passed, including 13 facade tests. The sandbox blocked socket binding, so the facade tests used in-process HTTP streams.
+
+Regenerated all three fixtures from a writable btrfs copy of the proof home and staged them for handoff. [Summary](/home/hatch/workspace/council-tool/impl/dist/phase2-facade-deliverables/phase2-facade-summary.txt) · [meetings.json](/home/hatch/workspace/council-tool/impl/dist/phase2-facade-deliverables/app-fixtures/meetings.json) · [state.json](/home/hatch/workspace/council-tool/impl/dist/phase2-facade-deliverables/app-fixtures/state.json) · [packets.json](/home/hatch/workspace/council-tool/impl/dist/phase2-facade-deliverables/app-fixtures/packets.json)

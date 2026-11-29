@@ -1,0 +1,25 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'expo.modules.councilhost'
+version = '1.0.0'
+
+def appScripts = projectDir.toPath().resolve('../../../scripts').normalize().toFile()
+def generatedJniLibs = layout.buildDirectory.dir('generated/councilHost/jniLibs')
+
+def fetchCouncilNode = tasks.register('fetchCouncilNode', Exec) {
+  inputs.files(new File(appScripts, 'fetch-council-node.sh'), new File(appScripts, 'termux-node.lock'))
+  outputs.dir(generatedJniLibs)
+  commandLine 'bash', new File(appScripts, 'fetch-council-node.sh'), generatedJniLibs.get().asFile
+}
+
+android {
+  namespace 'expo.modules.councilhost'
+  sourceSets.main.jniLibs.srcDir(generatedJniLibs)
+}
+
+tasks.named('preBuild').configure {
+  dependsOn(fetchCouncilNode)
+}
