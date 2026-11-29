@@ -47,7 +47,11 @@ You can run this with zero API spend: subscription-based CLI/web seats plus a lo
 
 ## Status
 
-Implemented: the core meeting engine and store, the MCP server, the HTTP facade with its host runner (CLI seats, interruption reconciliation, execution bounds), the Fold hosting scripts under `scripts/fold/`, and the Expo Android app under `app/`. The engine test suite runs in two store modes (linked and link-free) and the full meeting flow — create, rounds, synthesis, human approval, and resume after a mid-run kill — is verified end-to-end on a single Android device. See `PLAN.md` for the phase breakdown and `PROTOCOL.md` / `PRODUCT.md` for the specification.
+Implemented: the core meeting engine and store, the MCP server, the HTTP facade with its host runner (CLI seats, interruption reconciliation, execution bounds), the Fold hosting scripts under `scripts/fold/`, and the Expo Android app under `app/`. The engine test suite runs in two store modes (linked and link-free) and the full meeting flow — create, rounds, synthesis, human approval, and resume after a mid-run kill — is verified end-to-end on a single Android device. On-device operation is verified, not just unit-tested: the facade runs supervised on the phone and passed a formal 24-hour residency acceptance (2026-11-28), both CLI seat kinds (codex-cli and claude-code-cli) have completed real meetings through the on-device facade, and the Android app has verified multiple seats of the same kind in one meeting, live following of the device's light/dark appearance, mention replies anchored to the exact note that was sent, and resuming a meeting from the app after the host process was killed mid-round. See `PLAN.md` for the phase breakdown and `PROTOCOL.md` / `PRODUCT.md` for the specification.
+
+## Trying the preview
+
+The preview is invite-only while it stabilises. You need an Android phone running the Shelly host environment, your own Codex and/or Claude Code subscription (bring-your-own-subscription — see below), and the app APK attached to the preview release on this repository. Meetings run entirely on your device; your CLI credentials never leave it. Please file what you find as GitHub Issues — the meeting and packet identifiers shown in the app let a report be traced against the stored record exactly.
 
 ## Your accounts, your CLIs
 
