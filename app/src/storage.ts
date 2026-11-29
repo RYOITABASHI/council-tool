@@ -85,3 +85,39 @@ export function saveSettings(patch: Partial<Settings>): Promise<void> {
   pendingWrite = write.catch(() => undefined);
   return write;
 }
+
+function meetingSeenKey(facadeUrl: string, id: string): string {
+  return 'council.meetingSeen:' + JSON.stringify([facadeUrl.trim().replace(/\/+$/, ''), id]);
+}
+
+let pendingSeenWrite: Promise<void> = Promise.resolve();
+
+export function markMeetingSeen(facadeUrl: string, id: string, timestamp: number): Promise<void> {
+  if (!Number.isFinite(timestamp)) return Promise.resolve();
+  const key = meetingSeenKey(facadeUrl, id);
+  const write = pendingSeenWrite.then(async () => {
+    const previous = Number(await AsyncStorage.getItem(key) ?? NaN);
+    if (!Number.isFinite(previous) || timestamp > previous) {
+      await AsyncStorage.setItem(key, String(timestamp));
+    }
+  });
+  pendingSeenWrite = write.catch(() => undefined);
+  return write;
+}
+
+export async function getMeetingSeenTimes(facadeUrl: string, ids: string[]): Promise<Map<string, number>> {
+  const seen = new Map<string, number>();
+  if (!ids.length) return seen;
+  try {
+    await pendingSeenWrite;
+    const keys = ids.map(id => meetingSeenKey(facadeUrl, id));
+    const values = new Map(await AsyncStorage.multiGet(keys));
+    ids.forEach((id, index) => {
+      const value = values.get(keys[index]);
+      if (value && Number.isFinite(Number(value))) seen.set(id, Number(value));
+    });
+  } catch {
+    // Local read markers are optional; the meeting list still loads.
+  }
+  return seen;
+}

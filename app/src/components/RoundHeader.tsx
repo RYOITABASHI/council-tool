@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
-import type { DisplayStyle } from '../storage';
 import type { ReceptionRow, Round, RoundState } from '../types';
 import { lineHeightFor, useTheme } from './styles';
 
@@ -32,54 +31,22 @@ export function roundPurpose(round: Round): string {
   return '追加ラウンド';
 }
 
-/**
- * The collapsed reception line: "回答済み n/m席", then every waived or absent seat by name, so an
- * abstention is never hidden behind the count.
- */
-export function receptionSummary(rows: ReceptionRow[]): string {
-  const answered = rows.filter(row => row.state === 'received').length;
-  const parts = [`回答済み ${answered}/${rows.length}席`];
-  for (const row of rows) {
-    if (row.state === 'waived' || row.state === 'absent') parts.push(`${row.seat_id} ${receptionLabels[row.state]}`);
-  }
-  return parts.join(' ・ ');
-}
+type Props = { round: Round; phase: RoundState['phase']; rows: ReceptionRow[] };
 
-type Props = { round: Round; phase: RoundState['phase']; rows: ReceptionRow[]; variant?: DisplayStyle };
-
-/**
- * Round separator styled like LINE's centered date pill (line) or a Slack date divider (slack). The
- * pill names the round and its purpose plus the phase; under it, a one-line reception summary that a
- * tap on the header expands into one row per seat (with the reason for a waived / absent seat).
- */
-export function RoundHeader({ round, phase, rows, variant = 'line' }: Props) {
+export function RoundHeader({ round, phase, rows }: Props) {
   const { colors, ui } = useTheme();
   const [expanded, setExpanded] = useState(false);
   const phaseLabel = phase === 'frozen' ? '凍結' : '進行中';
   const purpose = roundPurpose(round);
-  const summary = rows.length > 0 ? receptionSummary(rows) : '';
-  const flagged = rows.some(row => row.state === 'waived' || row.state === 'absent');
-  const pillInk = variant === 'slack' ? colors.ink : colors.pillInk;
-
-  // No numberOfLines: the pill sizes to its whole label (and may wrap) rather than being cut to "R".
-  const pill = (
-    <View style={[styles.pill, { backgroundColor: colors.pill },
-      variant === 'slack' && { backgroundColor: colors.chatBg, borderColor: colors.rail, borderWidth: StyleSheet.hairlineWidth }]}>
-      <Text style={[styles.label, { color: pillInk }]}>
-        <Text style={styles.round}>{round}</Text>
-        {` ${purpose}`}
-        <Text style={styles.phase}>{` ・ ${phaseLabel}`}</Text>
-      </Text>
-    </View>
-  );
-
-  const heading = variant === 'slack' ? (
+  const heading = (
     <View style={styles.divider}>
       <View style={[styles.rule, { backgroundColor: colors.rail }]} />
-      {pill}
+      <Text style={[styles.label, { color: colors.muted }]}>
+        {round} {purpose}{rows.length > 0 ? (expanded ? '  ︿' : '  ﹀') : ''}
+      </Text>
       <View style={[styles.rule, { backgroundColor: colors.rail }]} />
     </View>
-  ) : pill;
+  );
 
   if (rows.length === 0) {
     return (
@@ -93,16 +60,11 @@ export function RoundHeader({ round, phase, rows, variant = 'line' }: Props) {
   return (
     <View style={styles.header}>
       <Pressable accessibilityRole="button" accessibilityState={{ expanded }}
-        accessibilityLabel={`ラウンド ${round} ${purpose} ${phaseLabel}。${summary}`}
+        accessibilityLabel={`ラウンド ${round} ${purpose} ${phaseLabel}`}
         accessibilityHint={expanded ? '受理状況の内訳を閉じる' : '受理状況の内訳を開く'}
         onPress={() => setExpanded(value => !value)}
         style={({ pressed }) => [styles.toggle, pressed && styles.pressed]}>
         {heading}
-        {/* The summary spans the header's width, so it is never boxed to its exact measured width. */}
-        <Text style={[ui.muted, styles.summary, flagged && { color: colors.amber }]}>
-          {summary}
-          <Text style={{ color: colors.muted }}>{expanded ? '  ︿' : '  ﹀'}</Text>
-        </Text>
       </Pressable>
       {expanded && (
         <View style={[styles.rows, { borderColor: colors.rail }]}>
@@ -132,16 +94,9 @@ const styles = StyleSheet.create({
   header: { alignItems: 'center', gap: 4, paddingTop: 12, paddingBottom: 8 },
   toggle: { alignSelf: 'stretch', alignItems: 'center', gap: 4, borderRadius: 8, paddingVertical: 2 },
   pressed: { opacity: 0.6 },
-  divider: { flexDirection: 'row', alignItems: 'center', alignSelf: 'stretch' },
+  divider: { flexDirection: 'row', alignItems: 'center', alignSelf: 'stretch', gap: 8 },
   rule: { flex: 1, height: StyleSheet.hairlineWidth },
-  // LINE's date pill: dark grey, light text at about 11dp. Slack's divider pill: same size, outlined.
-  pill: { flexShrink: 0, maxWidth: '92%', borderRadius: 14, paddingHorizontal: 12, paddingVertical: 3 },
-  label: { fontSize: 11.5, lineHeight: lineHeightFor(11.5), fontWeight: '600', textAlign: 'center' },
-  round: { fontWeight: '800' },
-  phase: { fontWeight: '400' },
-  summary: {
-    alignSelf: 'stretch', fontSize: 11.5, lineHeight: lineHeightFor(11.5), textAlign: 'center', paddingHorizontal: 16,
-  },
+  label: { maxWidth: '90%', fontSize: 11.5, lineHeight: lineHeightFor(11.5), textAlign: 'center' },
   rows: {
     alignSelf: 'stretch', marginHorizontal: 24, paddingVertical: 4, paddingHorizontal: 12, gap: 4,
     borderLeftWidth: 2,
