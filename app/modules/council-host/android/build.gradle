@@ -7,17 +7,19 @@ group = 'expo.modules.councilhost'
 version = '1.0.0'
 
 def appScripts = projectDir.toPath().resolve('../../../scripts').normalize().toFile()
-def generatedJniLibs = layout.buildDirectory.dir('generated/councilHost/jniLibs')
+// A plain File, not a Provider: the Android SourceSet API rejects Provider
+// instances, and the task dependency is carried explicitly by preBuild below.
+def generatedJniLibsDir = new File(layout.buildDirectory.get().asFile, 'generated/councilHost/jniLibs')
 
 def fetchCouncilNode = tasks.register('fetchCouncilNode', Exec) {
   inputs.files(new File(appScripts, 'fetch-council-node.sh'), new File(appScripts, 'termux-node.lock'))
-  outputs.dir(generatedJniLibs)
-  commandLine 'bash', new File(appScripts, 'fetch-council-node.sh'), generatedJniLibs.get().asFile
+  outputs.dir(generatedJniLibsDir)
+  commandLine 'bash', new File(appScripts, 'fetch-council-node.sh'), generatedJniLibsDir
 }
 
 android {
   namespace 'expo.modules.councilhost'
-  sourceSets.main.jniLibs.srcDir(generatedJniLibs)
+  sourceSets.main.jniLibs.srcDir(generatedJniLibsDir)
 }
 
 tasks.named('preBuild').configure {
