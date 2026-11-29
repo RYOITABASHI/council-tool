@@ -131,7 +131,8 @@ export function createConfiguredHttpServer(env: NodeJS.ProcessEnv = process.env,
           const body = await readJson(request);
           const args = validate('open_round', { meeting_id: meetingId, mention: body });
           requireArgument('mention' in args);
-          return sendJson(response, 202, { runner: await runner.mention(meetingId, args.mention) });
+          const { runner: runnerState, packet_id } = await runner.mention(meetingId, args.mention);
+          return sendJson(response, 202, { runner: runnerState, packet_id });
         }
         if (action === 'approve') {
           const body = await readJson(request);

@@ -13,7 +13,7 @@ export interface CreateMeetingResponse {
   meeting_id: string;
 }
 
-export type RunnerPhase = 'idle' | 'running' | 'awaiting_approval' | 'error' | 'done';
+export type RunnerPhase = 'idle' | 'running' | 'awaiting_approval' | 'interrupted' | 'error' | 'done';
 
 export interface RunnerState {
   phase: RunnerPhase;
@@ -24,6 +24,12 @@ export interface RunnerState {
 export interface MentionRequest {
   seat_id: string;
   text: string;
+}
+
+export interface MentionResponse {
+  runner: RunnerState;
+  /** packet_id of the note this send committed; absent from facades that predate it. */
+  packet_id?: string;
 }
 
 export type ApproveDecision = 'approve' | 'reject';

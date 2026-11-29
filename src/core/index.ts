@@ -11,7 +11,7 @@ import {
 import { answer } from './model.js';
 import type { Delivery, Meeting, NoteAttribution, Operation, Operations, Principal, Setup } from './model.js';
 import { resolveMaterial, synthesis } from './synthesis.js';
-import type { CouncilError, StoredSeatConfig } from './types.js';
+import type { CouncilError, RoundState, StoredSeatConfig } from './types.js';
 import { fail, mergeSetup, record, requireArgument, validate } from './validation.js';
 import { acknowledgeInput, getPackets, getState, inputPacketAllowed, packetIntact, runnerEvidence } from './views.js';
 import type { InputReceipt } from './views.js';
@@ -515,7 +515,8 @@ export class Core {
     });
   }
 
-  private openRound(m: Meeting, args: Operations['open_round'], c: Call, humanMention: boolean) {
+  private openRound(m: Meeting, args: Operations['open_round'], c: Call, humanMention: boolean):
+    { status: 'ok'; round_state: RoundState; packet_id?: string } {
     chairOnly(m, c);
     checkOverride(args.deadline, c.now);
     const recognized = (id: string) => this.isHuman?.(id) ?? this.knownHumans.has(id);
@@ -530,7 +531,9 @@ export class Core {
         ? { origin: { kind: 'human', principal: c.principal }, addressee: seat_id } : chairNote(c));
       const round_state = startRound(m, `R${m.rounds.length}`, args.deadline, c.now, c.position, seat_id);
       currentRound(m)!.requestPacketId = packet_id;
-      return { ...ok, round_state };
+      // A mention's caller needs the note it just committed (the facade returns it so the app
+      // can anchor on this exact note); a plain round opening has no note to name.
+      return { ...ok, round_state, packet_id };
     }
     if (args.round === 'R0' ? m.state !== 'CREATED' || !hasHuman()
       : m.state !== 'GATE' || currentRound(m)?.state.round !== 'R0') stateError(m);

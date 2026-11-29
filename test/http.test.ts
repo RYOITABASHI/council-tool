@@ -355,7 +355,10 @@ test('starts single-flight and records a directed round and superseding synthesi
   runCli.mockClear();
   const text = 'What changes if the budget is cut?';
   expect(await post(`${path}/mention`, { seat_id: 'observer', text })).toEqual({
-    status: 202, body: { runner: { phase: 'running', detail: null, updated_at: expect.any(String) } },
+    status: 202, body: {
+      runner: { phase: 'running', detail: null, updated_at: expect.any(String) },
+      packet_id: expect.any(String),
+    },
   });
   await waitForPhase(path, 'awaiting_approval');
   expect(runCli.mock.calls).toHaveLength(2);
@@ -388,6 +391,38 @@ test('starts single-flight and records a directed round and superseding synthesi
   });
   expect(await post(`${path}/approve`, { decision: 'approve' }))
     .toEqual({ status: 200, body: { meeting_state: 'APPROVED' } });
+}, 90_000);
+
+test('returns the packet_id of the note each mention commits, even for identical texts', async () => {
+  runCli.mockReset();
+  runCli.mockImplementation(async (_config, prompt) => {
+    if (prompt.startsWith('Chair gate')) return '{"result":"pass"}';
+    if (prompt.startsWith('Chair synthesis')) return JSON.stringify(synthesis);
+    return 'A stub seat answer.';
+  });
+  const path = await createMeeting([codexSeat, { seat_id: 'observer', kind: 'codex-cli' }]);
+  expect((await post(`${path}/start`)).status).toBe(202);
+  await waitForPhase(path, 'awaiting_approval');
+  const noteIds = async () => (await getPackets(path)).body.new_packets
+    .filter(entry => entry.packet.header.kind === 'note')
+    .map(entry => entry.packet.header.packet_id);
+  expect(await noteIds()).toEqual([]);
+
+  const text = 'What changes if the budget is cut?';
+  const first = await post<{ packet_id: string }>(`${path}/mention`, { seat_id: 'observer', text });
+  expect(first.status).toBe(202);
+  expect(first.body).toMatchObject({ runner: { phase: 'running' }, packet_id: expect.any(String) });
+  await waitForPhase(path, 'awaiting_approval');
+  // The response named the one note this send committed — no re-identification involved.
+  expect(await noteIds()).toEqual([first.body.packet_id]);
+
+  const second = await post<{ packet_id: string }>(`${path}/mention`, { seat_id: 'observer', text });
+  expect(second.status).toBe(202);
+  expect(second.body.packet_id).toEqual(expect.any(String));
+  expect(second.body.packet_id).not.toBe(first.body.packet_id);
+  await waitForPhase(path, 'awaiting_approval');
+  // The identical second text committed a second note, and its response named that one.
+  expect(await noteIds()).toEqual([first.body.packet_id, second.body.packet_id]);
 }, 90_000);
 
 test('preserves pending approval when the mentioned seat has exhausted its quota', async () => {

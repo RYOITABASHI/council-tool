@@ -6,7 +6,7 @@ import {
 } from 'react-native';
 import type { NativeScrollEvent, NativeSyntheticEvent, TextInputSelectionChangeEvent } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { describeFacadeError, FacadeError, fetchMeeting, fetchRunner, postApprove, postMention } from '../api';
+import { describeFacadeError, FacadeError, fetchMeeting, fetchRunner, postApprove, postMention, resumeMeeting } from '../api';
 import { AgendaAnnouncement } from '../components/AgendaAnnouncement';
 import { AttestRow } from '../components/AttestRow';
 import { ChatHeader, HeaderIcon, HeaderPill } from '../components/ChatHeader';
@@ -94,6 +94,8 @@ function TimeoutNotice() {
 type SentPost = {
   /** Bumped per send, so each send triggers one reveal. */
   seq: number;
+  /** The note packet_id the mention response returned for this send, when the facade names it. */
+  packetId?: string;
   /** The body exactly as sent (the facade persists it verbatim in the note). */
   text: string;
   /** The explicitly selected addressee. */
@@ -105,12 +107,12 @@ type SentPost = {
 };
 
 /**
- * The note packet this send created, found in refreshed data (the mention response carries no
- * packet_id): a note that was not there before the send, whose text is the sent body, whose seat (if
- * the facade records one) is the addressee, and whose created_at is not earlier than anything that
- * existed before (same facade clock, commit order). If several qualify, the first committed wins: the
- * send's own note is committed right after the snapshot, so an identical post arriving later (another
- * device, a repeat send) never takes the anchor over.
+ * Fallback for a facade whose mention response carries no packet_id: the note packet this send
+ * created, found in refreshed data — a note that was not there before the send, whose text is the
+ * sent body, whose seat (if the facade records one) is the addressee, and whose created_at is not
+ * earlier than anything that existed before (same facade clock, commit order). If several qualify,
+ * the first committed wins: the send's own note is committed right after the snapshot, so an
+ * identical post arriving later (another device, a repeat send) never takes the anchor over.
  */
 function findSentNote(packets: GetPacketsResponse, sent: SentPost): string | undefined {
   for (const entry of packets.new_packets) {
@@ -209,7 +211,9 @@ function MeetingContent({ data, displayStyle, refreshing, refresh, openPacket, f
   useEffect(() => () => clearTimeout(retryTimer.current), []);
 
   // Where the sent post sits in the current list (line: item index; thread: section + item index).
-  const sentId = follow && findSentNote(packets, follow);
+  // The packet_id the facade returned for the send is the anchor; findSentNote only serves
+  // facades that do not return one.
+  const sentId = follow ? follow.packetId ?? findSentNote(packets, follow) : undefined;
   const sentLocation = (() => {
     if (sentId === undefined) return undefined;
     const isSent = (item: ListItem) => item.type === 'packet' && item.entry.packet.header.packet_id === sentId;
@@ -488,6 +492,9 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
   const terminal = phase === 'APPROVED' || phase === 'REJECTED';
   const canPoll = !fixture && !!state && !terminal;
   const canApprove = !!connection && phase === 'AWAITING_APPROVAL';
+  // The facade marks a meeting whose run was cut short (device reboot, host update) as
+  // runner 'interrupted'; only the resume route continues it — mentions stay closed meanwhile.
+  const canResume = !!connection && !terminal && runner?.phase === 'interrupted';
   const canMention = !!connection && !!state && !terminal &&
     phase !== 'CREATED' && phase !== 'OPEN' &&
     !state.round_states.some(round => round.phase === 'open') &&
@@ -658,11 +665,18 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
     ], { cancelable: true });
   }
 
+  function resume() {
+    void write(async ({ facadeUrl, token, id }) => {
+      await resumeMeeting(facadeUrl, token, id);
+    });
+  }
+
   const canSend = canMention && seatId !== undefined && !!text.trim() && !writeBusy;
   function sendMention() {
     if (!canSend || seatId === undefined) return;
     const body = text.trim();
-    // What the meeting held before this send, to tell the new note apart once a refresh brings it.
+    // What the meeting held before this send; the fallback anchor (findSentNote) tells the new
+    // note apart with it when the facade does not name the note in its response.
     const before = data?.packets.new_packets ?? [];
     const knownIds = new Set(before.map(entry => entry.packet.header.packet_id));
     const after = before.reduce((latest, entry) => {
@@ -670,14 +684,16 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
       return Number.isNaN(at) ? latest : Math.max(latest, at);
     }, -Infinity);
     void write(async ({ facadeUrl, token, id }) => {
-      const nextRunner = await postMention(facadeUrl, token, id, { seat_id: seatId, text: body });
+      const { runner: nextRunner, packet_id } = await postMention(facadeUrl, token, id, { seat_id: seatId, text: body });
       if (active.current) {
         setMeeting(current => current && { ...current, runner: nextRunner });
         setText('');
         setCursor(0);
         setAddressee(undefined);
         setPickerOpen(false);
-        setFollow(previous => ({ seq: (previous?.seq ?? 0) + 1, text: body, seatId, knownIds, after }));
+        setFollow(previous => ({
+          seq: (previous?.seq ?? 0) + 1, text: body, seatId, knownIds, after, packetId: packet_id,
+        }));
       }
     });
   }
@@ -729,6 +745,7 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
   const postingReason = fixture ? 'サンプル会議のため投稿できません'
     : terminal ? 'この会議は終了しています'
     : !connectionConfigured ? '設定で接続すると投稿できます'
+    : runner?.phase === 'interrupted' ? '会議が中断されています。再開すると投稿できます'
     : '会議の進行中は投稿できません';
   const update = () => refresh();
   function openPacket(packetId: string) {
@@ -799,6 +816,20 @@ function MeetingView({ fixture, meetingId }: { fixture: boolean; meetingId?: str
                     disabled={writeBusy} onPress={() => confirmApproval('reject')}
                     style={[ui.button, styles.bandButton, { backgroundColor: colors.redBackground }, writeBusy && ui.disabled]}>
                     <Text style={[ui.label, ui.buttonText, { color: colors.red }]}>{approvalLabels.reject}</Text>
+                  </Pressable>
+                </View>
+              </>
+            )}
+            {canResume && (
+              <>
+                {/* The run was cut short outside the meeting (reboot, host update); resume continues it. */}
+                <Text style={ui.muted}>会議が中断されています（端末の再起動や更新で実行が止まりました）。</Text>
+                {runner?.detail != null && <Text style={ui.muted}>{runner.detail}</Text>}
+                <View style={styles.controls}>
+                  <Pressable accessibilityRole="button" accessibilityHint="中断した会議を再開し、議論を続けます"
+                    disabled={writeBusy} onPress={resume}
+                    style={[ui.button, ui.primary, styles.bandButton, writeBusy && ui.disabled]}>
+                    <Text style={[ui.primaryText, ui.buttonText]}>再開する</Text>
                   </Pressable>
                 </View>
               </>
