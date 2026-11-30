@@ -294,7 +294,7 @@ const styles = StyleSheet.create({
   line: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   lineText: { flex: 1, minWidth: 0 },
   topic: { fontSize: 16, fontWeight: '600', lineHeight: lineHeightFor(16) },
-  timestamp: { fontSize: 12, lineHeight: lineHeightFor(12), fontVariant: ['tabular-nums'], textAlign: 'right', flexShrink: 0 },
+  timestamp: { fontSize: 12, lineHeight: lineHeightFor(12), fontVariant: ['tabular-nums'], textAlign: 'right', flexShrink: 0, minWidth: 44 },
   preview: { fontSize: 14, lineHeight: lineHeightFor(14) },
   pill: { minWidth: 20, alignItems: 'center', borderRadius: 999, paddingHorizontal: 6, paddingVertical: 2, flexShrink: 0 },
   pillText: { fontSize: 11, lineHeight: lineHeightFor(11), fontWeight: '600' },
