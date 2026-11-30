@@ -27,6 +27,10 @@ export function audit(m, when, operation, event, detail) {
     m.audit.push({ at: iso(when.wall), operation, event, ...(detail === undefined ? {} : { detail }) });
 }
 export function append(m, now, kind, location, body, metadata = {}) {
+    // Attribution is only for notes and must be well formed; never drop it silently.
+    if (Object.hasOwn(metadata, 'note') && (kind !== 'note' || !noteAttributionValid(m, metadata.note))) {
+        fail('invalid_argument');
+    }
     const header = { ...location, meeting_id: m.id, created_at: packetTimestamp(now.wall), kind };
     const packet_id = randomUUID();
     const packet_sha = packetSha({ header, body });
@@ -42,6 +46,19 @@ export function append(m, now, kind, location, body, metadata = {}) {
         missing: [], ...metadata,
     });
     return packet;
+}
+const plain = (v) => v !== null && typeof v === 'object' &&
+    (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
+const exactKeys = (v, keys) => Object.keys(v).length === keys.length && keys.every(key => Object.hasOwn(v, key));
+/** Shape of a note's origin and addressee; the addressee must be a configured seat. */
+export function noteAttributionValid(m, value) {
+    if (!plain(value) || !exactKeys(value, ['origin', 'addressee']))
+        return false;
+    const { origin, addressee } = value;
+    return plain(origin) && exactKeys(origin, ['kind', 'principal']) &&
+        (origin.kind === 'human' || origin.kind === 'chair') &&
+        typeof origin.principal === 'string' && origin.principal.length > 0 && !/[\uD800-\uDFFF]/u.test(origin.principal) &&
+        (addressee === null || (typeof addressee === 'string' && findSeat(m, addressee) !== undefined));
 }
 export function stateError(m) {
     return fail('invalid_state', { meeting_state: m.state });

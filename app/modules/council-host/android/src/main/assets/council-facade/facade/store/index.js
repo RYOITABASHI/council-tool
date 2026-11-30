@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -9,8 +9,8 @@ import { answer } from '../core/model.js';
 import { ERROR_CODES, ROUNDS } from '../core/types.js';
 import { mergeSetup, record, validate } from '../core/validation.js';
 import { inputPacketAllowed } from '../core/views.js';
-import { bodySha } from '../packet/index.js';
-import { descriptorPath, identityAt, ManifestFile, openRegular, revisionGeneration, sameEntry, sameIdentity, stageFile, StoreFiles } from './files.js';
+import { bodySha, packetSha } from '../packet/index.js';
+import { contentDigest, copyExclusive, descriptorPath, entryName, identityAt, identityNonce, ManifestFile, openRegular, probeLinkCapability, revisionGeneration, sameEntry, sameIdentity, stageFile, StoreFiles } from './files.js';
 import { legacyPositionsFit } from './legacy-positions.js';
 export const storePollIntervalMs = 250;
 export function requireClockEpoch(epoch) {
@@ -35,6 +35,37 @@ export function withStoreAccess(context, work) {
     finally {
         access = previous;
     }
+}
+/**
+ * PR-D: packet bytes are used as data only when they are a packet of this meeting, stored under
+ * this id, whose packet_sha (PROTOCOL §3.4, the existing packetSha) still matches. Anything else is
+ * quarantined. This is the store's check in both modes; in link mode it is the only one.
+ */
+export function trustedPacket(raw, meeting_id, packet_id) {
+    if (!record(raw) || !record(raw.header) || !record(raw.body))
+        return undefined;
+    const { header } = raw;
+    if (header.packet_id !== packet_id || header.meeting_id !== meeting_id || typeof header.kind !== 'string' ||
+        typeof header.packet_sha !== 'string')
+        return undefined;
+    try {
+        return packetSha(raw) === header.packet_sha ?
+            raw : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+/**
+ * PR-D: the in-memory stand-in for a quarantined packet. The untrusted bytes are never kept: the
+ * stand-in is an inert note with no round, seat, or supersedes, so it cannot count toward a seat's
+ * quota, decide a gate, or steer any other core state. It is marked quarantined and never served.
+ */
+function quarantinedPacket(meeting_id, packet_id) {
+    return {
+        header: { packet_id, packet_sha: '', meeting_id, created_at: '', kind: 'note', round: null, seat_id: null, supersedes: null },
+        body: { text: '' },
+    };
 }
 function historyAtOrBefore(before, after) {
     return before.length <= after.length && before.every((entry, index) => isDeepStrictEqual(entry, after[index]));
@@ -901,13 +932,16 @@ function legacyTimeoutConsistent(revision, latestTick) {
     return round?.state.phase !== 'open' || round.relativeSeconds === null || (round.deadline !== null &&
         scheduledAt === BigInt(round.deadline.ns) - seconds(round.relativeSeconds));
 }
-function legacyRevisionReplay(revision, readPacket, latestTick) {
+/** The legacy revision checks that do not read packet contents. */
+function legacyRevisionConsistent(revision, latestTick) {
     const { state, rejectionReason, convenerHuman } = revision;
     const reasonMatches = state === 'REJECTED' ?
         rejectionReason === 'reopened' || rejectionReason === 'rejected' : rejectionReason === undefined;
-    if (typeof convenerHuman === 'boolean' && reasonMatches && legacySetupConsistent(revision) &&
-        legacyTimeoutConsistent(revision, latestTick) && legacyRoundsConsistent(revision, latestTick) &&
-        legacyStateMatches(revision, readPacket)) {
+    return typeof convenerHuman === 'boolean' && reasonMatches && legacySetupConsistent(revision) &&
+        legacyTimeoutConsistent(revision, latestTick) && legacyRoundsConsistent(revision, latestTick);
+}
+function legacyRevisionReplay(revision, readPacket, latestTick) {
+    if (legacyRevisionConsistent(revision, latestTick) && legacyStateMatches(revision, readPacket)) {
         return legacyReceptionReplay(revision, readPacket);
     }
 }
@@ -922,6 +956,13 @@ function parseManifest(bytes) {
     if (!manifest.meetings || typeof manifest.meetings !== 'object' || Array.isArray(manifest.meetings) ||
         Object.values(manifest.meetings).some(revision => typeof revision !== 'string') ||
         (manifest.presence !== undefined && typeof manifest.presence !== 'string') ||
+        (manifest.deletedMeeting !== undefined &&
+            (typeof manifest.deletedMeeting !== 'string' || !manifest.generation ||
+                Object.hasOwn(manifest.meetings, manifest.deletedMeeting))) ||
+        (manifest.proofScheme !== undefined && (manifest.proofScheme !== 'sealed' || manifest.generation === undefined)) ||
+        (manifest.revisionDigests !== undefined &&
+            (!manifest.revisionDigests || typeof manifest.revisionDigests !== 'object' || Array.isArray(manifest.revisionDigests) ||
+                Object.entries(manifest.revisionDigests).some(([id, digest]) => !Object.hasOwn(manifest.meetings, id) || typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)))) ||
         (manifest.generation !== undefined &&
             (!Number.isSafeInteger(manifest.generation) || manifest.generation < 1 || !manifest.presence))) {
         throw new Error('Invalid council store manifest');
@@ -944,23 +985,55 @@ function checkCheckpointOrder(prior, next) {
         throw new Error('Council store checkpoint offset changed within its clock epoch');
     }
 }
-function flock(fd, mode, nonblocking = false) {
+let flockDialect;
+export function flock(fd, mode, nonblocking = false) {
     // The parent keeps the inherited file description open after flock exits.
-    const options = nonblocking ? [mode, '--nonblock', '--conflict-exit-code', '75'] : [mode];
-    const lock = spawnSync('flock', [...options, '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] });
-    if (lock.error)
-        throw lock.error;
-    if (nonblocking && lock.status === 75)
-        return false;
-    if (lock.status !== 0)
-        throw new Error('Could not lock council store: ' + lock.stderr.toString());
-    return true;
+    const run = (dialect) => {
+        const options = dialect === 'gnu' ? [mode] : [mode === '--shared' ? '-s' : '-x'];
+        if (nonblocking) {
+            if (dialect === 'gnu')
+                options.push('--nonblock', '--conflict-exit-code', '75');
+            else
+                options.push('-n');
+        }
+        const lock = spawnSync('flock', [...options, '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] });
+        if (lock.error) {
+            if (flockDialect === undefined && dialect === 'gnu')
+                flockDialect = 'gnu';
+            throw lock.error;
+        }
+        return lock;
+    };
+    let lock = run(flockDialect ?? 'gnu');
+    if (flockDialect === undefined) {
+        if (lock.status !== 0 && /(?:unknown|unrecognized|invalid) option/i.test(lock.stderr.toString())) {
+            flockDialect = 'toybox';
+            lock = run(flockDialect);
+        }
+        else {
+            flockDialect = 'gnu';
+        }
+    }
+    if (lock.status === 0)
+        return true;
+    if (nonblocking) {
+        if (flockDialect === 'gnu' && lock.status === 75)
+            return false;
+        if (flockDialect === 'toybox' && lock.status === 1 && lock.stderr.length === 0)
+            return false;
+    }
+    throw new Error('Could not lock council store: ' + lock.stderr.toString());
 }
 function presencePaths(directory, key) {
     return [join(directory, '.presence'), join(directory, '.presence.' + key)];
 }
 function presenceInode(identity) {
     return `${identity.dev}:${identity.ino}:${identity.birthtimeNs}`;
+}
+function samePresenceInode(a, b) {
+    const [aDev, aIno] = a.split(':');
+    const [bDev, bIno] = b.split(':');
+    return aDev === bDev && aIno === bIno;
 }
 function readPresenceToken(path) {
     const fd = openRegular(path);
@@ -1001,10 +1074,100 @@ function initializePresenceToken(path, anchorPath) {
         staged.close();
     }
 }
+function presenceWitnessBytes(path, identity) {
+    const fd = openRegular(path);
+    try {
+        const actual = fstatSync(fd, { bigint: true });
+        const bytes = readFileSync(fd);
+        const live = identityAt(path);
+        if (!actual.isFile() || actual.nlink !== 1n || (actual.mode & 4095n) !== 384n ||
+            !sameEntry(identity, actual) || !sameEntry(actual, fstatSync(fd, { bigint: true })) ||
+            !sameEntry(actual, live) || live?.nlink !== 1n || actual.mode !== live.mode)
+            presenceChanged();
+        return bytes;
+    }
+    finally {
+        closeSync(fd);
+    }
+}
+function matchesPresenceWitness(bytes, expected) {
+    try {
+        return isDeepStrictEqual(JSON.parse(bytes.toString('utf8')), expected);
+    }
+    catch {
+        return false;
+    }
+}
+function readPresenceWitness(path, expected, identity) {
+    if (!matchesPresenceWitness(presenceWitnessBytes(path, identity), expected))
+        presenceChanged();
+}
+function presenceWitnessStagePrefix(binding) {
+    return '.presence-witness-' + binding.directory + '-' + contentDigest(JSON.stringify(binding));
+}
+function isTornPresenceWitness(directory, binding, bytes) {
+    const expected = Buffer.from(JSON.stringify(binding));
+    if (bytes.length >= expected.length || !bytes.equals(expected.subarray(0, bytes.length)))
+        return false;
+    const prefix = presenceWitnessStagePrefix(binding) + '.';
+    return readdirSync(directory).some(name => {
+        if (!name.startsWith(prefix) || !name.endsWith('.tmp'))
+            return false;
+        const path = join(directory, name);
+        const identity = identityAt(path);
+        return identity?.isFile() && presenceWitnessBytes(path, identity).equals(expected);
+    });
+}
 /** Presence belongs to a core, including when cores use the same FileStore adapter. */
 export class StorePresence {
     locks = new Map();
     directories = new Map();
+    nonceChecks = new Map();
+    withinDirectory(key, checkDirectory, work) {
+        const previous = this.nonceChecks.get(key);
+        this.nonceChecks.set(key, { checkDirectory });
+        try {
+            return work();
+        }
+        finally {
+            if (previous)
+                this.nonceChecks.set(key, previous);
+            else
+                this.nonceChecks.delete(key);
+        }
+    }
+    claim(directory, key, path, fd, expected, token, install, fresh = false) {
+        const interval = this.nonceChecks.get(key);
+        const check = () => {
+            interval?.checkDirectory();
+            const dir = statSync(directory, { bigint: true });
+            if (`${dir.dev}:${dir.ino}` !== key)
+                presenceChanged();
+            const held = fstatSync(fd, { bigint: true });
+            const actual = identityAt(path);
+            if (!held.isFile() || !actual?.isFile() || held.nlink !== 1n || actual.nlink !== 1n ||
+                !sameIdentity(expected, held) || !sameEntry(held, actual) ||
+                readFileSync(descriptorPath(fd), 'utf8') !== token || !sameEntry(held, identityAt(path)))
+                presenceChanged();
+            return held;
+        };
+        const actual = check();
+        const cached = interval?.cached;
+        if (!fresh && install === undefined && cached?.fd === fd &&
+            sameEntry(cached.identity, actual) && cached.identity.ctimeNs === actual.ctimeNs)
+            return cached.nonce;
+        const nonce = identityNonce(fd, check, install);
+        if (interval) {
+            delete interval.cached;
+            if (install === undefined) {
+                const after = check();
+                if (sameEntry(actual, after) && actual.ctimeNs === after.ctimeNs) {
+                    interval.cached = { fd, identity: after, nonce };
+                }
+            }
+        }
+        return nonce;
+    }
     get canReanchor() {
         for (const [key, lock] of this.locks) {
             if (lock.exclusive) {
@@ -1027,25 +1190,72 @@ export class StorePresence {
         if (!held && !anchor && !expected)
             return;
         const presence = identityAt(path);
-        if (!presence?.isFile() || (held && !sameIdentity(presence, held.identity)) ||
-            (anchor && (!anchor.isFile() || !sameIdentity(presence, anchor))))
+        if (!presence?.isFile() || (held && !sameIdentity(presence, held.identity)))
             presenceChanged();
         if (expected && expected.directory !== key) {
             // A directory copy has its own lock domain. Require both copied names
             // from the recorded directory before enrolling its existing inode.
             const oldAnchor = presencePaths(directory, expected.directory)[1];
-            if (held || presenceInode(presence) === expected.inode ||
-                !identityAt(oldAnchor)?.isFile() || readPresenceToken(oldAnchor) !== expected.token)
+            const old = identityAt(oldAnchor);
+            if (held || samePresenceInode(presenceInode(presence), expected.inode) ||
+                !old?.isFile() || readPresenceToken(path) !== expected.token)
                 presenceChanged();
+            if (expected.scheme === 'recorded') {
+                if (presence.nlink !== 1n || sameIdentity(presence, old))
+                    presenceChanged();
+                readPresenceWitness(oldAnchor, expected, old);
+            }
+            else {
+                const aliased = sameIdentity(presence, old);
+                const localAlias = anchor !== undefined && sameIdentity(presence, anchor);
+                if ((aliased && presence.nlink !== 2n) ||
+                    (!aliased && (presence.nlink !== (localAlias ? 2n : 1n) || old.nlink !== 1n)) ||
+                    readPresenceToken(oldAnchor) !== expected.token)
+                    presenceChanged();
+            }
+            if (anchor && (!anchor.isFile() || (expected.scheme !== 'recorded' && sameIdentity(presence, anchor) ?
+                presence.nlink !== 2n : anchor.nlink !== 1n)))
+                presenceChanged();
+            return;
         }
-        else if ((!anchor && !enrolling) || (expected && presenceInode(presence) !== expected.inode)) {
+        else if ((!anchor && !enrolling) || (expected && !samePresenceInode(presenceInode(presence), expected.inode))) {
             presenceChanged();
         }
-        if (expected && readPresenceToken(path) !== expected.token)
+        if (expected?.scheme === 'recorded') {
+            if (presence.nlink !== 1n || (anchor && sameIdentity(presence, anchor)))
+                presenceChanged();
+            if (anchor) {
+                const bytes = presenceWitnessBytes(anchorPath, anchor);
+                if (!matchesPresenceWitness(bytes, expected) && !(enrolling && isTornPresenceWitness(directory, expected, bytes))) {
+                    presenceChanged();
+                }
+            }
+            const fd = held?.fd ?? openRegular(path);
+            try {
+                if (this.claim(directory, key, path, fd, presence, expected.token) !== expected.claim)
+                    presenceChanged();
+            }
+            finally {
+                if (!held) {
+                    const interval = this.nonceChecks.get(key);
+                    if (interval?.cached?.fd === fd)
+                        delete interval.cached;
+                    closeSync(fd);
+                }
+            }
+        }
+        else if ((anchor && (!anchor.isFile() || !sameIdentity(presence, anchor) || presence.nlink !== 2n)) ||
+            (!anchor && presence.nlink !== 1n) || (expected && readPresenceToken(path) !== expected.token))
             presenceChanged();
     }
     // Called under the directory transaction lock, including during EX -> SH.
-    withLock(root, key, directory, reanchor, expected, enrolling, stageEnrollment, bind, published, work) {
+    withLock(root, key, directory, files, reanchor, expected, enrolling, stageEnrollment, bind, published, work) {
+        // A recorded binding's claim is already read by checkBinding below —
+        // including via the held lock's binding when no explicit binding is
+        // passed — so the fallback self-probe (and its getfattr dialect
+        // classification) must run before that first nonce read.
+        if ((expected ?? this.locks.get(key)?.binding)?.scheme === 'recorded')
+            files.requireCopySupport();
         this.checkBinding(directory, key, expected, enrolling);
         const held = this.locks.get(key);
         if (held) {
@@ -1056,18 +1266,30 @@ export class StorePresence {
         }
         const [path, anchorPath] = presencePaths(directory, key);
         const anchor = identityAt(anchorPath);
+        const copied = expected !== undefined && expected.directory !== key;
+        const copiedAnchor = copied ? presencePaths(directory, expected.directory)[1] : undefined;
+        const copiedAlias = copiedAnchor !== undefined && sameIdentity(identityAt(path), identityAt(copiedAnchor));
+        const recorded = expected?.scheme === 'recorded' || copiedAlias ||
+            (copied && anchor !== undefined && !sameIdentity(anchor, identityAt(path))) || (!anchor && files.noLink);
+        // The recorded scheme reads and writes nonce claims below; the fallback
+        // self-probe (which also classifies the getfattr dialect) must have run
+        // before any of them, not only when the witness anchor is missing.
+        if (recorded)
+            files.requireCopySupport();
         if (!anchor && !expected)
             initializePresenceToken(path, anchorPath);
-        const fd = openRegular(anchor ? anchorPath : path, constants.O_RDWR);
+        const fd = openRegular(anchor && !recorded ? anchorPath : path, constants.O_RDWR);
         let directoryFd;
         let keep = false;
         let linked = false;
+        let witness;
+        let binding;
         let registered = false;
         try {
             // The two names designate the same inode. A fresh peer validates the
             // alias too, so replacement of the public name cannot bypass a live SH.
             // The key lets a copied directory establish presence for its own inode.
-            const bootstrap = anchor === undefined;
+            const bootstrap = anchor === undefined || (recorded && (copied || enrolling));
             if (!flock(fd, reanchor || bootstrap ? '--exclusive' : '--shared', true)) {
                 throw new Error('Shared council store has a live peer in a different clock epoch');
             }
@@ -1078,16 +1300,98 @@ export class StorePresence {
             const token = readFileSync(fd, 'utf8');
             if (!presenceTokenPattern.test(token))
                 presenceChanged();
-            const binding = { directory: key, inode: presenceInode(identity), token };
             // Keep both inodes alive as long as this core owns presence.
             directoryFd = openSync(directory, 'r');
+            const tokenBinding = { directory: key, inode: presenceInode(identity), token };
+            if (recorded) {
+                if (copiedAlias) {
+                    const old = identityAt(copiedAnchor);
+                    const staged = stageFile(join(directory, '.presence-split'), token);
+                    try {
+                        if (!old || !sameEntry(old, identityAt(copiedAnchor)) || !sameEntry(old, identityAt(path)) ||
+                            !sameIdentity(identity, old) || fstatSync(fd, { bigint: true }).nlink !== 2n)
+                            presenceChanged();
+                        renameSync(staged.path, copiedAnchor);
+                        fsyncSync(directoryFd);
+                    }
+                    finally {
+                        staged.close();
+                    }
+                }
+                let claim = this.claim(directory, key, path, fd, identity, token, undefined, true);
+                if (!copied && expected?.scheme === 'recorded') {
+                    if (claim !== expected.claim)
+                        presenceChanged();
+                }
+                else if (claim === undefined) {
+                    if (anchor)
+                        presenceChanged();
+                    claim = randomUUID();
+                    this.claim(directory, key, path, fd, identity, token, claim);
+                    if (this.claim(directory, key, path, fd, identity, token, undefined, true) !== claim)
+                        presenceChanged();
+                }
+                if (claim === undefined)
+                    presenceChanged();
+                binding = !copied && expected?.scheme === 'recorded' ? expected : { ...tokenBinding, scheme: 'recorded', claim };
+            }
+            else {
+                binding = tokenBinding;
+            }
             if (bootstrap) {
                 fsyncSync(fd);
                 // The public name must survive before any record can refer to it.
                 fsyncSync(directoryFd);
             }
             stageEnrollment(binding);
-            if (bootstrap) {
+            if (binding.scheme === 'recorded') {
+                const repair = anchor && !matchesPresenceWitness(presenceWitnessBytes(anchorPath, anchor), binding);
+                if (anchor && bootstrap && !repair) {
+                    // An interrupted enrollment may have left all bytes visible
+                    // before syncing the witness file.
+                    files.requireCopySupport();
+                    const witnessFd = openRegular(anchorPath);
+                    try {
+                        if (!sameEntry(anchor, fstatSync(witnessFd, { bigint: true })))
+                            presenceChanged();
+                        fsyncSync(witnessFd);
+                        fsyncSync(directoryFd);
+                        readPresenceWitness(anchorPath, binding, anchor);
+                    }
+                    finally {
+                        closeSync(witnessFd);
+                    }
+                }
+                if (repair || !anchor) {
+                    files.requireCopySupport();
+                    if (repair) {
+                        const bytes = presenceWitnessBytes(anchorPath, anchor);
+                        if ((!copied && !enrolling) || !isTornPresenceWitness(directory, binding, bytes) ||
+                            this.claim(directory, key, path, fd, identity, token) !== binding.claim)
+                            presenceChanged();
+                        this.checkBinding(directory, key, expected ?? binding, true);
+                        if (!presenceWitnessBytes(anchorPath, anchor).equals(bytes))
+                            presenceChanged();
+                        renameSync(anchorPath, join(directory, '.presence-witness-' + randomUUID() + '.invalid'));
+                        fsyncSync(directoryFd);
+                    }
+                    const bytes = JSON.stringify(binding);
+                    const staged = stageFile(join(directory, presenceWitnessStagePrefix(binding)), bytes);
+                    let retain = false;
+                    try {
+                        fsyncSync(directoryFd);
+                        copyExclusive(staged.path, staged.identity, anchorPath, directoryFd, contentDigest(bytes), identity => { witness = identity; });
+                    }
+                    catch (error) {
+                        retain = error.code !== 'EEXIST' && !witness;
+                        throw error;
+                    }
+                    finally {
+                        staged.close(retain);
+                    }
+                }
+            }
+            else if (bootstrap) {
                 linkSync(path, anchorPath);
                 linked = true;
                 fsyncSync(directoryFd);
@@ -1118,7 +1422,13 @@ export class StorePresence {
                 try {
                     // An enrollment that failed before publishing its binding can
                     // retry with the original presence inode.
-                    if (linked && !registered && sameIdentity(identityAt(anchorPath), fstatSync(fd, { bigint: true }))) {
+                    if (witness && binding && !registered && sameEntry(witness, identityAt(anchorPath))) {
+                        readPresenceWitness(anchorPath, binding, witness);
+                        unlinkSync(anchorPath);
+                        if (directoryFd !== undefined)
+                            fsyncSync(directoryFd);
+                    }
+                    else if (linked && !registered && sameIdentity(identityAt(anchorPath), fstatSync(fd, { bigint: true }))) {
                         unlinkSync(anchorPath);
                         if (directoryFd !== undefined)
                             fsyncSync(directoryFd);
@@ -1146,6 +1456,7 @@ const heldTransactions = new Map();
 /** An immutable checkpoint publishes the revision index and clock state together. */
 export class FileStore {
     clock;
+    options;
     root;
     identity;
     key;
@@ -1153,8 +1464,9 @@ export class FileStore {
     loadedFiles;
     active;
     detached = false;
-    constructor(root, clock) {
+    constructor(root, clock, options = {}) {
         this.clock = clock;
+        this.options = options;
         requireClockEpoch(this.clock?.epoch);
         this.root = resolve(root);
         mkdirSync(this.root, { recursive: true, mode: 0o700 });
@@ -1203,11 +1515,14 @@ export class FileStore {
                 presence.checkBinding(files.root.path, this.key, binding, enrolling);
                 files.check();
             };
-            return presence.withLock(this.root, this.key, files.root.path, checkpoint?.epoch !== this.clock.epoch, (transaction.durable ?? transaction.enrollment)?.record.presence, !!transaction.enrollment, binding => {
+            return presence.withLock(this.root, this.key, files.root.path, files, checkpoint?.epoch !== this.clock.epoch, (transaction.durable ?? transaction.enrollment)?.record.presence, !!transaction.enrollment, binding => {
                 if (transaction.durable)
                     return;
                 if (transaction.enrollment) {
                     manifestFile.checkEnrollment(transaction.enrollment);
+                    if (transaction.enrollment.record.presence.scheme === undefined && binding.scheme === 'recorded') {
+                        transaction.enrollment = manifestFile.replaceEnrollment(transaction.enrollment, { ...transaction.enrollment.record, presence: binding }, () => check(binding, true));
+                    }
                 }
                 else {
                     const { snapshot } = transaction;
@@ -1299,13 +1614,19 @@ export class FileStore {
         }
     }
     withSnapshot(fd, directory, presence, work) {
-        const manifestFile = new ManifestFile(directory, this.key, fd);
-        manifestFile.validateBeforeLock(parseManifest);
+        new ManifestFile(directory, this.key, fd).validateBeforeLock(parseManifest);
         // The directory inode itself is the transaction lock. There is no
         // separate lock pathname that can redirect subsequent transactions.
         flock(fd, '--exclusive');
         this.checkDirectoryPath();
-        const files = new StoreFiles(fd);
+        const noLink = this.options.forceNoLink === true || process.env.COUNCIL_STORE_NO_LINK === '1' || !probeLinkCapability(fd);
+        const checkDirectory = () => this.checkDirectoryPath();
+        const files = new StoreFiles(fd, noLink, checkDirectory);
+        return presence.withinDirectory(this.key, checkDirectory, () => this.openSnapshot(directory, files, presence, work));
+    }
+    openSnapshot(directory, files, presence, work) {
+        const { fd } = files.root;
+        const manifestFile = new ManifestFile(directory, this.key, fd, files, () => this.checkDirectoryPath());
         let durable = manifestFile.readDurable();
         const generation = files.checkpointGeneration();
         files.checkRevisionGeneration(generation);
@@ -1320,14 +1641,19 @@ export class FileStore {
         if (enrollment && (durable || enrollmentBinding?.directory !== this.key)) {
             throw new Error('Invalid council store manifest enrollment record');
         }
+        // Snapshot validation reads the recorded claim via checkBinding below;
+        // establish the fallback self-probe (and its getfattr dialect) first.
+        if ((durable?.record.presence ?? enrollmentBinding)?.scheme === 'recorded')
+            files.requireCopySupport();
+        const init = manifestFile.classifyInit(generation, durable, enrollment);
         if (!durable) {
             // This check is deliberately before journal recovery, which can
             // overwrite a marked manifest or remove evidence of migration.
-            const current = manifestFile.open();
+            const current = manifestFile.open(init);
             try {
                 const legacy = parseManifest(current?.bytes);
                 if (generation || legacy?.presence !== undefined ||
-                    files.hasUnexpectedPresenceAnchor(enrollmentBinding?.directory) || manifestFile.hasLegacyPublication()) {
+                    files.hasUnexpectedPresenceAnchor(enrollmentBinding?.directory, enrollmentBinding !== undefined && enrollmentBinding.scheme === undefined) || manifestFile.hasLegacyPublication()) {
                     throw new Error('Council store manifest or its durable checkpoint record is missing');
                 }
                 if (enrollment && enrollment.record.manifest !== (legacy ? current.bytes : null)) {
@@ -1350,19 +1676,27 @@ export class FileStore {
         }
         if (prior?.presence !== undefined && prior.presence !== durable?.record.presence.token)
             presenceChanged();
-        const prepareRestore = () => {
-            this.readMeetings(committed, files, true);
+        const checkRecoveryAuthority = () => {
             this.checkDirectoryPath();
-            presence.checkBinding(directory, this.key, durable?.record.presence);
+            manifestFile.checkDurable(durable);
+            manifestFile.checkEnrollment(enrollment);
+            presence.checkBinding(directory, this.key, durable?.record.presence ?? enrollmentBinding, !!enrollment);
             this.checkGeneration(files, generation);
             files.checkRevisionGeneration(generation);
             files.check();
+            if (generation && files.readCheckpoint(generation) !== published) {
+                throw new Error('Council store manifest checkpoint changed during recovery');
+            }
+        };
+        const prepareRestore = () => {
+            this.readMeetings(committed, files, true);
+            checkRecoveryAuthority();
             if (generation) {
                 // A writer can die before either alias is published. Sync all
                 // checkpoint artifacts before finalizing the pending revisions.
-                files.ensureCheckpointArtifacts(generation, published);
+                files.ensureCheckpointArtifacts(generation, published, checkRecoveryAuthority, true);
                 fsyncSync(fd);
-                this.publishRevisions(committed, files);
+                this.publishRevisions(committed, files, checkRecoveryAuthority);
             }
         };
         if (durable && !generation) {
@@ -1380,25 +1714,27 @@ export class FileStore {
             }
             if (prior && committed) {
                 checkCheckpointOrder(prior.checkpoint, committed.checkpoint);
-                if (Object.keys(prior.meetings).some(id => !Object.hasOwn(committed.meetings, id))) {
+                if (Object.keys(prior.meetings).some(id => id !== committed.deletedMeeting && !Object.hasOwn(committed.meetings, id))) {
                     throw new Error('Council store manifest checkpoint dropped a committed meeting');
                 }
             }
-            updateRecord = current => {
+            updateRecord = (current, verifyNonce) => {
                 const record = { ...durable.record, manifest: published };
                 durable = manifestFile.writeDurable(record, durable, () => {
                     manifestFile.checkContents(current);
                     prepareRestore();
+                    verifyNonce?.();
                 });
             };
         }
-        manifestFile.recover(durable, published, prepareRestore, updateRecord);
+        manifestFile.recover(durable, published, prepareRestore, updateRecord, init);
         const snapshot = manifestFile.open();
         const state = { fd, files, manifestFile, snapshot: undefined, durable, enrollment, presence, generation };
         try {
-            if (!durable && (!sameIdentity(legacySnapshot?.identity, snapshot?.identity) ||
-                legacySnapshot?.bytes !== snapshot?.bytes ||
-                files.hasUnexpectedPresenceAnchor(enrollmentBinding?.directory) || manifestFile.hasLegacyPublication())) {
+            if (!durable && ((!init && (!sameIdentity(legacySnapshot?.identity, snapshot?.identity) ||
+                legacySnapshot?.bytes !== snapshot?.bytes)) ||
+                (init && snapshot && snapshot.bytes !== 'null') ||
+                files.hasUnexpectedPresenceAnchor(enrollmentBinding?.directory, enrollmentBinding !== undefined && enrollmentBinding.scheme === undefined) || manifestFile.hasLegacyPublication())) {
                 throw new Error('Council store manifest changed during legacy admission');
             }
             const manifest = parseManifest(snapshot?.bytes);
@@ -1418,7 +1754,12 @@ export class FileStore {
             if (generation) {
                 this.checkDirectoryPath();
                 presence.checkBinding(directory, this.key, durable?.record.presence);
-                files.ensureCheckpointArtifacts(generation, published);
+                files.ensureCheckpointArtifacts(generation, published, checkRecoveryAuthority);
+                if (committed?.revisionDigests)
+                    this.publishRevisions(committed, files, checkRecoveryAuthority);
+                if (committed?.deletedMeeting !== undefined) {
+                    this.removeMeetingDirectory(committed.deletedMeeting, files, generation, checkRecoveryAuthority);
+                }
             }
             return work(state);
         }
@@ -1478,15 +1819,65 @@ export class FileStore {
         const storeHistory = [];
         // Legacy UUIDs carry no write order. Infer the order within each meeting
         // from persisted changes, then place those histories on one position sequence.
+        // PR-D: the order is inferred from packet contents, so it can only be inferred from verified packets
+        // (trustedPacket). A meeting with a packet that fails verification, and its reopen chain, are
+        // admitted on the manifest's selection without that inference (the revision checks that need no
+        // packet still apply); readMeetings quarantines the packet.
+        const verified = new Map();
+        const unverifiable = new Set();
+        for (const [id, { selected, retained }] of histories) {
+            const packets = new Map();
+            verified.set(id, packets);
+            const ids = new Set([selected, ...retained].flatMap(revision => revision?.packets.map(({ packet_id }) => packet_id) ?? []));
+            files.inDirectory(files.root, id, dir => files.inDirectory(dir, 'packets', packetDir => {
+                for (const packetId of ids) {
+                    const read = files.readPacketOrQuarantine(packetDir, packetId + '.json');
+                    const packet = 'value' in read ? trustedPacket(read.value, id, packetId) : undefined;
+                    if (packet)
+                        packets.set(packetId, packet);
+                    else
+                        unverifiable.add(id);
+                }
+            }));
+        }
+        // Sets iterate entries added during iteration, so this closes over whole reopen chains.
+        for (const id of unverifiable) {
+            const reopens = histories.get(id)?.selected?.reopens;
+            if (reopens)
+                unverifiable.add(reopens);
+            const child = reopenedBy.get(id);
+            if (child)
+                unverifiable.add(child);
+        }
         for (const [id, { selected, retained }] of histories) {
             if (!selected || (selected.rejectionReason === 'reopened') !== reopenedBy.has(id))
                 throw new Error(orderError);
-            const packets = new Map();
+            if (unverifiable.has(id)) {
+                // Only the packet-derived inference is skipped; every revision must still be consistent on its own.
+                // A malformed revision fails closed with the order error, never with a stray TypeError.
+                const consistent = (revision) => {
+                    try {
+                        return legacyRevisionConsistent(revision, latestTick);
+                    }
+                    catch {
+                        return false;
+                    }
+                };
+                if (![selected, ...retained].every(consistent))
+                    throw new Error(orderError);
+                continue;
+            }
+            const packets = verified.get(id);
             const readPacket = packetId => {
                 const cached = packets.get(packetId);
                 if (cached)
                     return cached;
-                const packet = files.inDirectory(files.root, id, dir => files.inDirectory(dir, 'packets', packetDir => files.read(packetDir, packetId + '.json', 'packet')));
+                const packet = files.inDirectory(files.root, id, dir => files.inDirectory(dir, 'packets', packetDir => {
+                    const read = files.readPacketOrQuarantine(packetDir, packetId + '.json');
+                    return 'value' in read ? trustedPacket(read.value, id, packetId) : undefined;
+                }));
+                if (!packet)
+                    throw new Error(orderError);
                 packets.set(packetId, packet);
                 return packet;
             };
@@ -1588,23 +1979,31 @@ export class FileStore {
         return Object.entries(manifest?.meetings ?? {}).map(([id, revision]) => files.inDirectory(files.root, id, dir => {
             const name = revision + '.json';
             const expected = revisionGeneration(name);
-            const { generation, ...state } = files.readRevision(dir, name, recover && expected > 0 && expected === manifest?.generation);
+            const { generation, ...state } = files.readRevision(dir, name, recover && expected > 0 && expected === manifest?.generation, manifest?.revisionDigests?.[id]);
             if (state.id !== id || (generation ?? 0) !== expected || expected > (manifest?.generation ?? 0)) {
                 throw new Error('Invalid council store manifest meeting revision');
             }
-            const packets = state.packets.length ? files.inDirectory(dir, 'packets', packetDir => state.packets.map(({ packet_id, ...metadata }) => ({
-                ...metadata, packet: files.read(packetDir, packet_id + '.json', 'packet'),
-            }))) : [];
+            const packets = state.packets.length ? files.inDirectory(dir, 'packets', packetDir => state.packets.map(({ packet_id, packet_digest, quarantined: _untrusted, ...metadata }) => {
+                const read = files.readPacketOrQuarantine(packetDir, packet_id + '.json', packet_digest);
+                const packet = 'value' in read ? trustedPacket(read.value, id, packet_id) : undefined;
+                if (packet)
+                    return { ...metadata, packet };
+                // PR-D: the meeting still loads; the packet is withheld on read and its file is left as is.
+                return {
+                    ...metadata, packet: quarantinedPacket(id, packet_id),
+                    quarantined: packet_digest === undefined ? { packet_id } : { packet_id, packet_digest },
+                };
+            })) : [];
             return { ...state, packets };
         }));
     }
-    publishRevisions(manifest, files) {
+    publishRevisions(manifest, files, authorize) {
         if (!manifest?.generation)
             return;
         for (const [id, revision] of Object.entries(manifest.meetings)) {
             const name = revision + '.json';
             if (revisionGeneration(name) === manifest.generation) {
-                files.inDirectory(files.root, id, dir => files.publishRevision(dir, name));
+                files.inDirectory(files.root, id, dir => files.publishRevision(dir, name, manifest.revisionDigests?.[id], authorize));
             }
         }
     }
@@ -1613,12 +2012,37 @@ export class FileStore {
         this.loadedFiles = { from: files, dependencies: new Map(files.dependencies) };
     }
     commit(changed, checkpoint) {
+        this.publishChanges(changed, checkpoint);
+    }
+    deleteMeeting(id, checkpoint) {
+        this.publishChanges([], checkpoint, id);
+    }
+    removeMeetingDirectory(id, files, generation, authorize) {
+        const path = join(files.root.path, entryName(id));
+        const directory = identityAt(path);
+        if (!directory)
+            return;
+        const previous = generation > 1 ? parseManifest(files.readCheckpoint(generation - 1)) : undefined;
+        if (!directory.isDirectory() || !previous || !Object.hasOwn(previous.meetings, id)) {
+            throw new Error('Invalid council store meeting directory for deletion');
+        }
+        authorize();
+        if (!sameIdentity(directory, identityAt(path)))
+            throw new Error('Council store meeting directory changed');
+        rmSync(path, { recursive: true });
+        fsyncSync(files.root.fd);
+        for (const key of files.dependencies.keys()) {
+            if (key === id || key.startsWith(id + '/'))
+                files.dependencies.delete(key);
+        }
+    }
+    publishChanges(changed, checkpoint, deletedMeeting) {
         this.validateEpoch();
         matchClockEpoch(this.clock.epoch, checkpoint.epoch);
         validateCheckpoint(checkpoint);
         const transaction = this.active;
         if (!transaction)
-            return this.transaction(() => this.commit(changed, checkpoint));
+            return this.transaction(() => this.publishChanges(changed, checkpoint, deletedMeeting));
         const { files, fd, manifestFile } = transaction;
         this.checkTransaction(transaction);
         if (this.changedSinceLoad(transaction.snapshot))
@@ -1637,19 +2061,54 @@ export class FileStore {
         if (!Number.isSafeInteger(generation))
             throw new Error('Council store manifest checkpoint generation exhausted');
         const revision = `${generation}-${randomUUID()}`;
-        const meetings = { ...transaction.snapshot?.manifest?.meetings };
+        const committed = transaction.snapshot?.manifest;
+        const meetings = { ...committed?.meetings };
+        const revisionDigests = { ...committed?.revisionDigests };
+        if (deletedMeeting !== undefined) {
+            if (!Object.hasOwn(meetings, deletedMeeting))
+                throw { code: 'not_found' };
+            entryName(deletedMeeting);
+            delete meetings[deletedMeeting];
+            delete revisionDigests[deletedMeeting];
+        }
         for (const meeting of changed) {
             files.inDirectory(files.root, meeting.id, dir => {
+                const committedRevision = committed?.meetings[meeting.id];
                 const packets = files.inDirectory(dir, 'packets', packetDir => {
-                    const entries = meeting.packets.map(({ packet, ...metadata }) => {
+                    const entries = meeting.packets.map(({ packet, quarantined, ...metadata }) => {
+                        // PR-D: a quarantined packet keeps its stored file and recorded digest; nothing is rewritten.
+                        if (quarantined) {
+                            return quarantined.packet_digest === undefined ? { ...metadata, packet_id: quarantined.packet_id }
+                                : { ...metadata, packet_id: quarantined.packet_id, packet_digest: quarantined.packet_digest };
+                        }
                         const packet_id = packet.header.packet_id;
-                        files.write(packetDir, packet_id + '.json', packet, 'packet', true);
-                        return { ...metadata, packet_id };
+                        const packet_digest = files.writePacket(packetDir, packet_id + '.json', packet, () => this.checkTransaction(transaction), () => {
+                            if (!committed || !committedRevision)
+                                return;
+                            // The packet itself may not be tracked in this transaction.
+                            const digest = committed.revisionDigests?.[meeting.id];
+                            if (digest === undefined)
+                                throw new Error('Council store committed meeting revision digest is missing');
+                            const name = committedRevision + '.json';
+                            const state = files.readRevision(dir, name, false, digest);
+                            const expected = revisionGeneration(name);
+                            if (state.id !== meeting.id || (state.generation ?? 0) !== expected ||
+                                expected > (committed.generation ?? 0)) {
+                                throw new Error('Invalid council store manifest meeting revision');
+                            }
+                            return state.packets.find(entry => entry.packet_id === packet_id)?.packet_digest;
+                        });
+                        return packet_digest === undefined ? { ...metadata, packet_id } : { ...metadata, packet_id, packet_digest };
                     });
                     fsyncSync(packetDir.fd);
                     return entries;
                 }, true);
-                files.write(dir, revision + '.json.pending', { ...meeting, packets, generation }, 'meeting revision');
+                const state = { ...meeting, packets, generation };
+                files.write(dir, revision + '.json.pending', state, 'meeting revision');
+                if (files.noLink)
+                    revisionDigests[meeting.id] = contentDigest(JSON.stringify(state));
+                else
+                    delete revisionDigests[meeting.id];
                 fsyncSync(dir.fd);
             }, true);
             meetings[meeting.id] = revision;
@@ -1661,12 +2120,20 @@ export class FileStore {
             transaction.snapshot = { ...manifestFile.initialize(), manifest: undefined };
         }
         const presence = transaction.durable.record.presence.token;
-        this.publishManifest(transaction, { checkpoint, meetings, presence, generation }, priorFiles);
+        this.publishManifest(transaction, { checkpoint, meetings, presence, generation,
+            ...(Object.keys(revisionDigests).length ? { revisionDigests } : {}),
+            ...(deletedMeeting === undefined ? {} : { deletedMeeting }) }, priorFiles);
+        // The checkpoint commits the deletion first so recovery can finish removing the directory.
+        if (deletedMeeting !== undefined) {
+            this.removeMeetingDirectory(deletedMeeting, files, generation, () => this.checkTransaction(transaction));
+        }
         this.recordLoad(transaction.snapshot, files);
     }
     publishManifest(transaction, manifest, priorFiles, enrollment) {
         const { files, manifestFile } = transaction;
         const snapshot = transaction.snapshot;
+        if (files.noLink)
+            manifest = { ...manifest, proofScheme: 'sealed' };
         const bytes = JSON.stringify(manifest);
         const binding = enrollment?.binding ?? transaction.durable.record.presence;
         const record = { manifest: bytes, presence: binding };
@@ -1676,7 +2143,12 @@ export class FileStore {
                 files.checkRevisionGeneration(transaction.generation);
                 files.checkStagedContents();
             }, linked);
-            this.publishRevisions(manifest, files);
+            this.publishRevisions(manifest, files, () => {
+                this.checkTransaction(transaction, manifest.generation, transaction.durable, binding);
+                if (files.readCheckpoint(manifest.generation) !== bytes) {
+                    throw new Error('Council store manifest checkpoint changed during publication');
+                }
+            });
         }, (durable, committed) => {
             this.checkTransaction(transaction, committed ? manifest.generation : transaction.generation, durable, binding);
             if (!committed && snapshot.manifest && transaction.generation === 0) {

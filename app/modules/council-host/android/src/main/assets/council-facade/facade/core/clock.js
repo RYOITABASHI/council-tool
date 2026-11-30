@@ -1,7 +1,5 @@
 import { readFileSync } from 'node:fs';
 function bootId() {
-    if (process.platform !== 'linux')
-        return;
     try {
         return readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || undefined;
     }

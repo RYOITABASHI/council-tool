@@ -1,7 +1,8 @@
-import { closeSync, constants, openSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, statSync } from 'node:fs';
 import { compare, iso, parseAbsolute } from '../core/clock.js';
 import { MEETING_STATES } from '../core/types.js';
-import { entryName, revisionGeneration, StoreFiles } from '../store/files.js';
+import { entryName, ManifestFile, revisionGeneration, sameIdentity, StoreFiles } from '../store/files.js';
+import { flock, trustedPacket } from '../store/index.js';
 function readManifest(files, generation) {
     if (generation > 0)
         return JSON.parse(files.readCheckpoint(generation));
@@ -27,7 +28,7 @@ function readSummary(files, manifest, id, revision) {
         throw new Error('Invalid meeting revision generation');
     return files.inDirectory(files.root, id, dir => {
         // A committed checkpoint can reference a revision whose final name is still being published.
-        const meeting = files.readRevision(dir, name, generation > 0 && generation === manifest.generation);
+        const meeting = files.readRevision(dir, name, generation > 0 && generation === manifest.generation, manifest.revisionDigests?.[id]);
         if (meeting.id !== id || (meeting.generation ?? 0) !== generation || typeof meeting.topic !== 'string' ||
             !MEETING_STATES.includes(meeting.state) || !Array.isArray(meeting.setup?.seats)) {
             throw new Error('Invalid meeting revision');
@@ -37,32 +38,44 @@ function readSummary(files, manifest, id, revision) {
                 throw new Error('Invalid meeting seat');
             return seat.seat_id;
         });
-        const packets = files.inDirectory(dir, 'packets', packetDir => meeting.packets.map(({ packet_id }) => {
-            const { header } = files.read(packetDir, entryName(packet_id) + '.json', 'packet');
-            if (header.meeting_id !== id || header.packet_id !== packet_id)
-                throw new Error('Invalid meeting packet');
-            return { kind: header.kind, time: timestamp(header.created_at) };
+        const packets = files.inDirectory(dir, 'packets', packetDir => meeting.packets.map(({ packet_id, packet_digest }, index) => {
+            const read = files.readPacketOrQuarantine(packetDir, entryName(packet_id) + '.json', packet_digest);
+            const packet = 'value' in read ? trustedPacket(read.value, id, packet_id) : undefined;
+            // PR-D: a quarantined packet is not trusted for timing, but the meeting stays listed.
+            if (!packet)
+                return undefined;
+            if (index === 0 && packet.header.kind !== 'agenda')
+                throw new Error('Missing original meeting agenda');
+            return { kind: packet.header.kind, time: timestamp(packet.header.created_at) };
         }));
-        const agenda = packets[0];
-        if (agenda?.kind !== 'agenda')
+        if (packets.length === 0)
             throw new Error('Missing original meeting agenda');
-        let updated = agenda.time;
+        const trusted = packets.flatMap(packet => packet ? [packet] : []);
+        const roundTimes = () => meeting.rounds.map(round => timestamp(round.state.opened_at));
+        const auditTimes = () => meeting.audit.map(event => timestamp(event.at));
+        const checkpointTime = (wall) => {
+            if (typeof wall !== 'string' || !/^-?\d+$/.test(wall))
+                throw new Error('Invalid meeting checkpoint time');
+            return timestamp(iso(BigInt(wall)));
+        };
+        const earliest = (times) => times.reduce((first, time) => !first || compare(time.instant, first.instant) < 0 ? time : first, undefined);
+        let checkpointed;
         if (generation > 0) {
             const activity = generation === manifest.generation ? manifest : readManifest(files, generation);
             if (activity?.generation !== generation || activity.meetings[id] !== revision) {
                 throw new Error('Invalid meeting checkpoint');
             }
-            const wall = activity.checkpoint.wall;
-            if (typeof wall !== 'string' || !/^-?\d+$/.test(wall))
-                throw new Error('Invalid meeting checkpoint time');
-            updated = timestamp(iso(BigInt(wall)));
+            checkpointed = checkpointTime(activity.checkpoint.wall);
         }
-        else {
+        // The original agenda's time is the creation time. PR-D: if it is quarantined, the earliest
+        // trusted activity stands in for it, and failing that the revision's checkpoint time.
+        const created = packets[0]?.time ?? earliest([...trusted.map(packet => packet.time), ...roundTimes(), ...auditTimes()]) ??
+            checkpointed ?? checkpointTime(manifest.checkpoint?.wall);
+        let updated = checkpointed ?? created;
+        if (generation === 0) {
             // Legacy revisions have no per-revision checkpoint wall time.
             const activity = [
-                ...packets.map(packet => packet.time),
-                ...meeting.audit.map(event => timestamp(event.at)),
-                ...meeting.rounds.map(round => timestamp(round.state.opened_at)),
+                ...trusted.map(packet => packet.time), ...auditTimes(), ...roundTimes(),
             ];
             updated = activity.reduce((latest, time) => compare(latest.instant, time.instant) < 0 ? time : latest, updated);
         }
@@ -70,7 +83,7 @@ function readSummary(files, manifest, id, revision) {
             activity: updated.instant,
             summary: {
                 meeting_id: id, topic: meeting.topic, meeting_state: meeting.state,
-                created_at: agenda.time.value, updated_at: updated.value, seat_ids,
+                created_at: created.value, updated_at: updated.value, seat_ids,
             },
         };
     });
@@ -86,8 +99,24 @@ export function listMeetings(home) {
         throw error;
     }
     try {
+        flock(fd, '--shared');
+        const identity = fstatSync(fd, { bigint: true });
+        if (!sameIdentity(identity, statSync(home, { bigint: true, throwIfNoEntry: false }))) {
+            throw new Error('Council store directory changed');
+        }
         const files = new StoreFiles(fd);
         const generation = files.checkpointGeneration();
+        const manifestFile = new ManifestFile(files.root.path, `${identity.dev}:${identity.ino}`, fd, files);
+        const durable = manifestFile.readDurable();
+        const init = manifestFile.classifyInit(generation, durable, manifestFile.readEnrollment(), true);
+        if (init)
+            return [];
+        files.checkRevisionGeneration(generation);
+        if (durable?.record.manifest) {
+            const recorded = JSON.parse(durable.record.manifest);
+            if (!recorded || (recorded.generation ?? 0) > generation)
+                throw new Error('Invalid meeting manifest checkpoint record');
+        }
         const manifest = readManifest(files, generation);
         if (manifest === null && generation === 0)
             return [];
@@ -104,6 +133,9 @@ export function listMeetings(home) {
                 return [];
             }
         });
+        if (!sameIdentity(identity, statSync(home, { bigint: true, throwIfNoEntry: false }))) {
+            throw new Error('Council store directory changed');
+        }
         return meetings.sort((a, b) => compare(b.activity, a.activity)).map(({ summary }) => summary);
     }
     finally {
