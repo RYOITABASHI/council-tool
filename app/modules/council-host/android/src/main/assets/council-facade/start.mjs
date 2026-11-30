@@ -1,3 +1,5 @@
+// Asset tree repaired 2026-11-30: facade/http/pairing.js restored to the bundle;
+// this comment also advances the asset version stamp so hosts redeploy the tree.
 import { writeFileSync } from 'node:fs';
 import { createConfiguredHttpServer } from './facade/http/server.js';
 
