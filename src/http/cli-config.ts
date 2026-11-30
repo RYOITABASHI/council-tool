@@ -52,7 +52,7 @@ function isExecutableFile(path: string): boolean {
 }
 
 /** The one resolution rule shared by the startup assertion and /health: env overrides, then PATH. */
-function cliCommandResolvable(
+export function cliCommandResolvable(
   env: NodeJS.ProcessEnv,
   configs: ReturnType<typeof resolveCliConfigs>,
   kind: 'codex' | 'claude',
@@ -78,14 +78,60 @@ export function assertCliCommandsResolvable(
   }
 }
 
+type SeatAvailability = Record<'codex' | 'claude', boolean>;
+
+const unavailable: SeatAvailability = { codex: false, claude: false };
+const healthTimeoutMs = 1000;
+const healthCacheMs = 5000;
+
+/** Read the last fresh executor report and refresh on demand without waiting for I/O. */
+export function createExecutorHealthCache(env: NodeJS.ProcessEnv): () => SeatAvailability {
+  const remote = resolveRemoteExecutor(env);
+  if (!remote || (!remote.kinds.has('codex') && !remote.kinds.has('claude'))) return () => unavailable;
+
+  let cached = unavailable;
+  let expiresAt = -Infinity;
+  let refreshing = false;
+
+  async function refresh(url: string) {
+    try {
+      const response = await fetch(new URL('/health', url), {
+        redirect: 'error',
+        signal: AbortSignal.timeout(healthTimeoutMs),
+      });
+      const body: unknown = response.ok ? await response.json() : null;
+      const kinds = body && typeof body === 'object' && 'kinds' in body ? body.kinds : null;
+      cached = {
+        codex: !!kinds && typeof kinds === 'object' && 'codex' in kinds && kinds.codex === true,
+        claude: !!kinds && typeof kinds === 'object' && 'claude' in kinds && kinds.claude === true,
+      };
+    } catch {
+      cached = unavailable;
+    } finally {
+      expiresAt = performance.now() + healthCacheMs;
+      refreshing = false;
+    }
+  }
+
+  return () => {
+    if (performance.now() < expiresAt) return cached;
+    if (!refreshing) {
+      refreshing = true;
+      void refresh(remote.url);
+    }
+    return unavailable;
+  };
+}
+
 /** Report, without failing, whether each CLI seat kind can run on this host. */
 export function cliSeatKindAvailability(
   env: NodeJS.ProcessEnv,
   configs: ReturnType<typeof resolveCliConfigs>,
-): Record<'codex' | 'claude', boolean> {
+  executorKinds: SeatAvailability = unavailable,
+): SeatAvailability {
   const remote = resolveRemoteExecutor(env);
   return {
-    codex: remote?.kinds.has('codex') || cliCommandResolvable(env, configs, 'codex').resolvable,
-    claude: remote?.kinds.has('claude') || cliCommandResolvable(env, configs, 'claude').resolvable,
+    codex: remote?.kinds.has('codex') ? executorKinds.codex : cliCommandResolvable(env, configs, 'codex').resolvable,
+    claude: remote?.kinds.has('claude') ? executorKinds.claude : cliCommandResolvable(env, configs, 'claude').resolvable,
   };
 }

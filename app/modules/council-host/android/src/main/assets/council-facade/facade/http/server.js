@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { blank, record, requireArgument, validate } from '../core/validation.js';
 import { createSeatExecutor } from '../drivers/remote.js';
-import { assertCliCommandsResolvable, cliSeatKindAvailability, resolveCliConfigs } from './cli-config.js';
+import { assertCliCommandsResolvable, cliSeatKindAvailability, createExecutorHealthCache, resolveCliConfigs } from './cli-config.js';
 import { HostRunner, isCliSeatKind } from './host-runner.js';
 import { createMeetingViews } from './meeting-views.js';
 import { createPairing, isClaimRequestAllowed, pairingBaseUrl } from './pairing.js';
@@ -68,13 +68,14 @@ export function createConfiguredHttpServer(env = process.env, options = {}) {
     const expectedAuthorization = Buffer.from(`Bearer ${token}`);
     const views = createMeetingViews(env);
     const cliConfigs = resolveCliConfigs(env);
+    const executorHealth = createExecutorHealthCache(env);
     const runner = new HostRunner(views.getCore, views.principal, options.runCli ?? createSeatExecutor(env), cliConfigs);
     const pairing = createPairing(env, token);
     const server = createServer(async (request, response) => {
         const path = request.url?.split('?', 1)[0] ?? '';
         if (request.method === 'GET' && path === '/health') {
             // CLI seat kinds only (codex / claude); api and local kinds are not claimed here.
-            return sendJson(response, 200, { ok: true, cli_seat_kinds: cliSeatKindAvailability(env, cliConfigs) });
+            return sendJson(response, 200, { ok: true, cli_seat_kinds: cliSeatKindAvailability(env, cliConfigs, executorHealth()) });
         }
         // Requests that fail the claim guards use the same auth and routing as an unknown path.
         if (request.method === 'POST' && path === '/pairing/claim' && isClaimRequestAllowed(request)) {

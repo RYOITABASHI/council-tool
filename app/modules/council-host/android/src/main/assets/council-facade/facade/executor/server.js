@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { runCliProcess } from '../drivers/index.js';
-import { resolveCliConfigs, resolveExecutionBounds } from '../http/cli-config.js';
+import { cliCommandResolvable, resolveCliConfigs, resolveExecutionBounds } from '../http/cli-config.js';
 import { createPairing, isClaimRequestAllowed, pairingBaseUrl } from '../http/pairing.js';
 const HOST = '127.0.0.1';
 const PORT = 8791;
@@ -42,13 +42,21 @@ export function createExecutorServer(env = process.env) {
     const expectedAuthorization = Buffer.from(`Bearer ${token}`);
     const configs = resolveCliConfigs(env);
     const bounds = resolveExecutionBounds(env);
+    const lastOutcomes = { codex: null, claude: null };
     const pairing = createPairing({
         COUNCIL_HOME: resolve(env.COUNCIL_HOME ?? join(homedir(), '.council-tool'), 'executor'),
         COUNCIL_PAIRING_ARM: env.COUNCIL_EXECUTOR_PAIRING_ARM,
     }, token);
     const server = createServer(async (request, response) => {
-        if (request.method === 'GET' && request.url === '/health')
-            return sendJson(response, 200, { ok: true });
+        if (request.method === 'GET' && request.url === '/health') {
+            const available = (kind) => lastOutcomes[kind]?.disposition !== 'execution_error' &&
+                cliCommandResolvable(env, configs, kind).resolvable;
+            return sendJson(response, 200, {
+                ok: true,
+                kinds: { codex: available('codex'), claude: available('claude') },
+                last_outcomes: lastOutcomes,
+            });
+        }
         if (request.method === 'POST' && request.url === '/pairing/claim' &&
             isClaimRequestAllowed(request) && pairing.claim()) {
             const address = server.address();
@@ -85,13 +93,16 @@ export function createExecutorServer(env = process.env) {
                 timeoutMs: Math.min(body.timeoutMs, bounds.timeoutMs),
                 outputLimitBytes: Math.min(body.outputLimitBytes, bounds.outputLimitBytes),
             }, body.prompt);
+            const disposition = 'error' in result ? result.error.disposition : 'completed';
+            lastOutcomes[body.kind] = { disposition, at: new Date().toISOString() };
             return sendJson(response, 200, {
-                disposition: 'error' in result ? result.error.disposition : 'completed',
+                disposition,
                 stdout: 'stdout' in result ? result.stdout : '',
                 stderr_tail: result.stderrTail,
             });
         }
         catch {
+            lastOutcomes[body.kind] = { disposition: executionError.disposition, at: new Date().toISOString() };
             return sendJson(response, 200, executionError);
         }
     });

@@ -129,6 +129,65 @@ test('serves health without authentication', async () => {
   });
 });
 
+test('reports cached executor health without waiting for the executor', async () => {
+  const executorUrl = 'http://127.0.0.1:8791';
+  const facade = createConfiguredHttpServer({
+    ...httpEnv, COUNCIL_HOME: home, COUNCIL_EXECUTOR_URL: executorUrl,
+    COUNCIL_EXECUTOR_TOKEN: 'executor-test', COUNCIL_EXECUTOR_KINDS: 'codex',
+    COUNCIL_CODEX_COMMAND: process.execPath, COUNCIL_CLAUDE_COMMAND: process.execPath,
+  });
+  const health = () => getResponse('/health', undefined, 'GET', facade);
+  const available = { status: 200, body: { ok: true, cli_seat_kinds: { codex: true, claude: true } } };
+  const unavailable = { status: 200, body: { ok: true, cli_seat_kinds: { codex: false, claude: true } } };
+  let now = 0;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+  let reply!: (response: Response) => void;
+  const fetchHealth = vi.fn<(input: URL, options: RequestInit) => Promise<Response>>(
+    () => new Promise<Response>(resolve => { reply = resolve; }),
+  );
+  vi.stubGlobal('fetch', fetchHealth);
+  try {
+    expect(await health()).toEqual(unavailable);
+    expect(await health()).toEqual(unavailable);
+    expect(fetchHealth).toHaveBeenCalledTimes(1);
+    const [input, options] = fetchHealth.mock.calls[0];
+    expect(input.href).toBe(executorUrl + '/health');
+    expect(options.headers).toBeUndefined();
+    reply(Response.json({ ok: true, kinds: { codex: true, claude: false } }));
+    await vi.waitFor(async () => expect(await health()).toEqual(available));
+    expect(fetchHealth).toHaveBeenCalledTimes(1);
+
+    for (const body of [{ ok: true, kinds: { codex: false } }, { ok: true, kinds: {} }, { ok: true }]) {
+      now += 5000;
+      expect(await health()).toEqual(unavailable);
+      reply(Response.json(body));
+      // Let the response body parse and the cache update before expiring it.
+      await new Promise(resolve => setImmediate(resolve));
+      expect(await health()).toEqual(unavailable);
+    }
+
+    now += 5000;
+    fetchHealth.mockRejectedValueOnce(new TypeError('Connection refused'));
+    expect(await health()).toEqual(unavailable);
+    expect(await health()).toEqual(unavailable);
+    expect(fetchHealth).toHaveBeenCalledTimes(5);
+
+    now += 5000;
+    fetchHealth.mockImplementationOnce((_input, { signal }) => new Promise((_resolve, reject) => {
+      signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+    }));
+    expect(await health()).toEqual(unavailable);
+    const timeoutSignal = fetchHealth.mock.calls[5][1].signal;
+    await vi.waitFor(() => expect(timeoutSignal?.aborted).toBe(true), { timeout: 2000 });
+    expect(await health()).toEqual(unavailable);
+    expect(fetchHealth).toHaveBeenCalledTimes(6);
+  } finally {
+    clock.mockRestore();
+    vi.unstubAllGlobals();
+    await new Promise<void>(resolve => facade.close(() => resolve()));
+  }
+});
+
 test('lists both meetings with their current state, newest activity first', async () => {
   const first = {
     meeting_id: meetingId, topic: 'Facade test', meeting_state: 'GATE',
