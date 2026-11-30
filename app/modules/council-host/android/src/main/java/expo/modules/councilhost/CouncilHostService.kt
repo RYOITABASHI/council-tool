@@ -133,6 +133,11 @@ class CouncilHostService : Service() {
       put("COUNCIL_HTTP_HOST", CouncilHost.HOST)
       put("COUNCIL_HTTP_PORT", CouncilHost.PORT.toString())
       put("COUNCIL_HTTP_TOKEN", CouncilHost.token(this@CouncilHostService))
+      CouncilHost.executorToken(this@CouncilHostService)?.let { token ->
+        put("COUNCIL_EXECUTOR_URL", CouncilHost.EXECUTOR_URL)
+        put("COUNCIL_EXECUTOR_TOKEN", token)
+        put("COUNCIL_EXECUTOR_KINDS", "codex,claude")
+      }
       put("COUNCIL_SUPERVISOR_PID", AndroidProcess.myPid().toString())
       put("COUNCIL_READY_FILE", ready.absolutePath)
       put("LD_LIBRARY_PATH", linkerDir.absolutePath)
