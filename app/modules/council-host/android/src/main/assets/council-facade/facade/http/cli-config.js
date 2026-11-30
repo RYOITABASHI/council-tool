@@ -81,14 +81,16 @@ export function createExecutorHealthCache(env) {
     let cached = unavailable;
     let expiresAt = -Infinity;
     let refreshing = false;
-    async function refresh(url) {
+    async function refresh(url, token) {
         try {
             const response = await fetch(new URL('/health', url), {
+                headers: { authorization: `Bearer ${token}` },
                 redirect: 'error',
                 signal: AbortSignal.timeout(healthTimeoutMs),
             });
             const body = response.ok ? await response.json() : null;
-            const kinds = body && typeof body === 'object' && 'kinds' in body ? body.kinds : null;
+            const kinds = body && typeof body === 'object' &&
+                'internal' in body && body.internal === true && 'kinds' in body ? body.kinds : null;
             cached = {
                 codex: !!kinds && typeof kinds === 'object' && 'codex' in kinds && kinds.codex === true,
                 claude: !!kinds && typeof kinds === 'object' && 'claude' in kinds && kinds.claude === true,
@@ -107,7 +109,7 @@ export function createExecutorHealthCache(env) {
             return cached;
         if (!refreshing) {
             refreshing = true;
-            void refresh(remote.url);
+            void refresh(remote.url, remote.token);
         }
         // Stale-while-revalidate: return the last report while its replacement is
         // fetched, so sparse polls do not flap to false on a healthy executor.

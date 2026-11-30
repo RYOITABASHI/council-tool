@@ -48,13 +48,18 @@ export function createExecutorServer(env = process.env) {
         COUNCIL_PAIRING_ARM: env.COUNCIL_EXECUTOR_PAIRING_ARM,
     }, token);
     const server = createServer(async (request, response) => {
+        const authorization = Buffer.from(request.headers.authorization ?? '');
+        const authenticated = authorization.length === expectedAuthorization.length &&
+            timingSafeEqual(authorization, expectedAuthorization);
         if (request.method === 'GET' && request.url === '/health') {
+            response.setHeader('cache-control', 'no-store');
             const available = (kind) => lastOutcomes[kind]?.disposition !== 'execution_error' &&
                 cliCommandResolvable(env, configs, kind).resolvable;
             return sendJson(response, 200, {
                 ok: true,
                 kinds: { codex: available('codex'), claude: available('claude') },
                 last_outcomes: lastOutcomes,
+                ...(authenticated && { internal: true }),
             });
         }
         if (request.method === 'POST' && request.url === '/pairing/claim' &&
@@ -69,9 +74,7 @@ export function createExecutorServer(env = process.env) {
         }
         if (request.method !== 'POST' || request.url !== '/execute')
             return sendJson(response, 404, executionError);
-        const authorization = Buffer.from(request.headers.authorization ?? '');
-        if (authorization.length !== expectedAuthorization.length ||
-            !timingSafeEqual(authorization, expectedAuthorization)) {
+        if (!authenticated) {
             return sendJson(response, 401, executionError);
         }
         let body;

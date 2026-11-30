@@ -18,6 +18,7 @@ import org.json.JSONObject
 internal object CouncilHost {
   const val HOST = "127.0.0.1"
   const val PORT = 8790
+  const val EXECUTOR_PORT = 8791
   const val EXECUTOR_URL = "http://127.0.0.1:8791"
 
   data class Status(
@@ -27,7 +28,10 @@ internal object CouncilHost {
     val restartCount: Int = 0
   )
 
+  data class ExecutorStatus(val running: Boolean = false, val restartCount: Int = 0)
+
   @Volatile var status = Status()
+  @Volatile var internalExecutorStatus = ExecutorStatus()
 
   fun isSupported(context: Context): Boolean =
     Build.VERSION.SDK_INT >= 26 &&
@@ -42,6 +46,13 @@ internal object CouncilHost {
     check(preferences(context).edit().putBoolean("enabled", enabled).commit())
   }
 
+  fun isInternalExecutorEnabled(context: Context) =
+    preferences(context).getBoolean("internal-executor-enabled", false)
+
+  fun setInternalExecutorEnabled(context: Context, enabled: Boolean) {
+    check(preferences(context).edit().putBoolean("internal-executor-enabled", enabled).commit())
+  }
+
   fun serviceIntent(context: Context) = Intent(context, CouncilHostService::class.java)
 
   fun startIfEnabled(context: Context) {
@@ -50,9 +61,14 @@ internal object CouncilHost {
     }
   }
 
+  fun token(context: Context) = persistedToken(context, "council-host-token")
+
+  fun internalExecutorToken(context: Context) =
+    persistedToken(context, "council-executor-internal-token")
+
   @Synchronized
-  fun token(context: Context): String {
-    val tokenFile = AtomicFile(File(context.noBackupFilesDir, "council-host-token"))
+  private fun persistedToken(context: Context, name: String): String {
+    val tokenFile = AtomicFile(File(context.noBackupFilesDir, name))
     try {
       return tokenFile.readFully().toString(Charsets.UTF_8)
     } catch (_: FileNotFoundException) {
@@ -149,6 +165,17 @@ class CouncilHostModule : Module() {
     }
 
     AsyncFunction("getToken") { CouncilHost.token(context) }
+    AsyncFunction("getInternalExecutorStatus") {
+      val status = CouncilHost.internalExecutorStatus
+      mapOf(
+        "enabled" to CouncilHost.isInternalExecutorEnabled(context),
+        "running" to status.running,
+        "restartCount" to status.restartCount
+      )
+    }
+    AsyncFunction("setInternalExecutorEnabled") { enabled: Boolean ->
+      CouncilHost.setInternalExecutorEnabled(context, enabled)
+    }
     AsyncFunction("getExecutorStatus") { CouncilHost.executorToken(context) != null }
     AsyncFunction("claimExecutor") { CouncilHost.claimExecutor(context) }
     AsyncFunction("clearExecutorToken") { CouncilHost.clearExecutorToken(context) }

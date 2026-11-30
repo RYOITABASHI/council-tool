@@ -1,10 +1,10 @@
 import { router } from 'expo-router';
 import { useEffect, useRef, useState } from 'react';
 import {
-  ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet,
+  ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Switch,
   Text, TextInput, View,
 } from 'react-native';
-import { councilHost } from '../../modules/council-host';
+import { councilHost, type InternalExecutorStatus } from '../../modules/council-host';
 import { useTheme } from '../components/styles';
 import { AGENT_PRESETS, displayStyles, loadSavedSettings, loadSettings, saveSettings } from '../storage';
 import type { Settings } from '../storage';
@@ -19,6 +19,9 @@ export default function SettingsScreen() {
   const [executorConnected, setExecutorConnected] = useState<boolean>();
   const [executorBusy, setExecutorBusy] = useState(false);
   const [executorFeedback, setExecutorFeedback] = useState('');
+  const [internalExecutorStatus, setInternalExecutorStatus] = useState<InternalExecutorStatus>();
+  const [internalExecutorBusy, setInternalExecutorBusy] = useState(false);
+  const [internalExecutorFeedback, setInternalExecutorFeedback] = useState('');
   const feedbackTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   useEffect(() => {
@@ -39,6 +42,29 @@ export default function SettingsScreen() {
     });
     return () => { active = false; };
   }, []);
+
+  useEffect(() => {
+    if (internalExecutorBusy || !councilHost?.getInternalExecutorStatus) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    async function refresh() {
+      try {
+        const status = await councilHost?.getInternalExecutorStatus?.();
+        if (active) setInternalExecutorStatus(status);
+      } catch {
+        if (active) setInternalExecutorStatus(undefined);
+      } finally {
+        if (active) timer = setTimeout(() => void refresh(), 2000);
+      }
+    }
+
+    void refresh();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [internalExecutorBusy]);
 
   if (!settings) return <ActivityIndicator accessibilityLabel="読み込み中" color={colors.accent} style={styles.loading} />;
 
@@ -94,6 +120,21 @@ export default function SettingsScreen() {
     }
   }
 
+  async function updateInternalExecutor(enabled: boolean) {
+    if (internalExecutorBusy || !councilHost?.setInternalExecutorEnabled) return;
+    setInternalExecutorBusy(true);
+    setInternalExecutorFeedback('');
+    try {
+      await councilHost.setInternalExecutorEnabled(enabled);
+      setInternalExecutorStatus(previous => previous && { ...previous, enabled });
+      setInternalExecutorFeedback('Council ホストの次回起動時に反映されます');
+    } catch {
+      setInternalExecutorFeedback(saveError);
+    } finally {
+      setInternalExecutorBusy(false);
+    }
+  }
+
   return (
     <KeyboardAvoidingView style={styles.screen} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.content}>
@@ -117,7 +158,7 @@ export default function SettingsScreen() {
 
         {councilHost?.getExecutorStatus && councilHost.claimExecutor && councilHost.clearExecutorToken && (
           <View style={ui.card}>
-            <Text accessibilityRole="header" style={ui.title}>実行器</Text>
+            <Text accessibilityRole="header" style={ui.title}>外部実行器</Text>
             <Text accessibilityLiveRegion="polite" style={ui.muted}>
               {executorConnected === undefined ? '接続状態を取得中' : executorConnected ? 'トークン取得済み' : '未接続'}
             </Text>
@@ -127,6 +168,27 @@ export default function SettingsScreen() {
               <Text style={[ui.label, ui.buttonText]}>{executorConnected ? 'トークンを削除' : '実行器とペアリング'}</Text>
             </Pressable>
             {!!executorFeedback && <Text accessibilityLiveRegion="polite" style={ui.muted}>{executorFeedback}</Text>}
+          </View>
+        )}
+
+        {councilHost?.getInternalExecutorStatus && councilHost.setInternalExecutorEnabled && (
+          <View style={ui.card}>
+            <Text accessibilityRole="header" style={ui.title}>内蔵実行器</Text>
+            <View style={styles.switchRow}>
+              <Text style={ui.label}>内蔵実行器を有効にする</Text>
+              <Switch accessibilityLabel="内蔵実行器を有効にする"
+                value={internalExecutorStatus?.enabled ?? false}
+                disabled={internalExecutorBusy || !internalExecutorStatus}
+                onValueChange={enabled => void updateInternalExecutor(enabled)} />
+            </View>
+            <Text style={ui.muted}>
+              {internalExecutorStatus
+                ? `${internalExecutorStatus.running ? '稼働中' : '停止中'}・再起動 ${internalExecutorStatus.restartCount} 回`
+                : '稼働状態を取得中'}
+            </Text>
+            {!!internalExecutorFeedback && (
+              <Text accessibilityLiveRegion="polite" style={ui.muted}>{internalExecutorFeedback}</Text>
+            )}
           </View>
         )}
 
@@ -192,6 +254,7 @@ const styles = StyleSheet.create({
   loading: { padding: 20 },
   content: { width: '100%', maxWidth: 560, alignSelf: 'center', padding: 12, gap: 12 },
   agent: { flexDirection: 'row', gap: 10, alignItems: 'center', paddingVertical: 6, minHeight: 44 },
+  switchRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   agentDetails: { flex: 1 },
   check: {
     width: 24, height: 24, borderRadius: 12, borderWidth: 1,

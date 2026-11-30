@@ -152,8 +152,8 @@ test('reports cached executor health without waiting for the executor', async ()
     expect(fetchHealth).toHaveBeenCalledTimes(1);
     const [input, options] = fetchHealth.mock.calls[0];
     expect(input.href).toBe(executorUrl + '/health');
-    expect(options.headers).toBeUndefined();
-    reply(Response.json({ ok: true, kinds: { codex: true, claude: false } }));
+    expect(options.headers).toEqual({ authorization: 'Bearer executor-test' });
+    reply(Response.json({ ok: true, internal: true, kinds: { codex: true, claude: false } }));
     await vi.waitFor(async () => expect(await health()).toEqual(available));
     expect(fetchHealth).toHaveBeenCalledTimes(1);
 
@@ -161,7 +161,8 @@ test('reports cached executor health without waiting for the executor', async ()
     // refresh runs; the refresh's reply then replaces it.
     now += 5000;
     expect(await health()).toEqual(available);
-    reply(Response.json({ ok: true, kinds: { codex: false } }));
+    // A responder that advertises seats without the authenticated marker is unavailable.
+    reply(Response.json({ ok: true, kinds: { codex: true, claude: true } }));
     // Let the response body parse and the cache update before expiring it.
     await new Promise(resolve => setImmediate(resolve));
     expect(await health()).toEqual(unavailable);
