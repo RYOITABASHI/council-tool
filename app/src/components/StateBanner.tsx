@@ -18,15 +18,17 @@ export function StateBanner({ state, canApprove = false }: { state: MeetingState
   const awaiting = state === 'AWAITING_APPROVAL';
   const warning = awaiting || state === 'GATE' || state === 'BARRIER';
   const danger = state === 'REJECTED';
-  // The chip is a View carrying the box style with a plain Text inside: a bare Text
-  // with background + padding mis-measures in the theme font and ellipsizes
-  // (「承認待ち」 rendered as 「承認…」), while a View sizes from its content.
+  // The chip is a View carrying the box style with a plain Text inside. In row
+  // layouts the theme font under-measures shrink-wrapped text, so the box is
+  // sized from the label length instead of the measured text width: measured
+  // sizing clipped the last glyph (「承認待ち」 rendered as 「承認待」).
   const backgroundColor = warning ? colors.amberBackground : danger ? colors.redBackground : colors.pale;
   const color = warning ? colors.amber : danger ? colors.red : colors.ink;
+  const label = labels[state];
   return (
     <View style={[ui.wrap, styles.banner]}>
-      <View style={[styles.chipBox, { backgroundColor }]}>
-        <Text style={[styles.chipText, { color }]}>{labels[state]}</Text>
+      <View style={[styles.chipBox, { backgroundColor, minWidth: 32 + label.length * 16 }]}>
+        <Text style={[styles.chipText, { color }]}>{label}</Text>
       </View>
       {awaiting && !canApprove && <Text style={ui.muted}>承認待ち（この画面からは承認できません）</Text>}
     </View>
@@ -35,6 +37,6 @@ export function StateBanner({ state, canApprove = false }: { state: MeetingState
 
 const styles = StyleSheet.create({
   banner: { alignItems: 'center' },
-  chipBox: { borderRadius: 12, paddingHorizontal: 8, paddingVertical: 2, overflow: 'hidden' },
-  chipText: { fontSize: 12, lineHeight: lineHeightFor(12) },
+  chipBox: { borderRadius: 12, paddingHorizontal: 8, paddingVertical: 2, alignItems: 'center' },
+  chipText: { fontSize: 12, lineHeight: lineHeightFor(12), fontWeight: '700' },
 });
