@@ -1015,9 +1015,11 @@ const styles = StyleSheet.create({
   },
   composerStatus: { fontSize: 12, paddingHorizontal: 8 },
   // Same View-wrapped chip pattern as StateBanner: a bare Text chip ellipsized
-  // (「宛先 @codex-b」 rendered as 「宛先 @cod…」) in the theme font.
-  chipBox: { borderRadius: 12, paddingHorizontal: 8, paddingVertical: 2, overflow: 'hidden' },
-  chipText: { fontSize: 12, lineHeight: lineHeightFor(12) },
+  // (「宛先 @codex-b」 rendered as 「宛先 @cod…」) in the theme font. No overflow
+  // clipping and wider padding, so an under-measured tail glyph spills into the
+  // padding instead of being cut.
+  chipBox: { borderRadius: 12, paddingHorizontal: 10, paddingVertical: 2 },
+  chipText: { fontSize: 12, lineHeight: lineHeightFor(12), fontWeight: '700' },
   typing: { fontStyle: 'italic' },
   composer: {},
   sheet: {
