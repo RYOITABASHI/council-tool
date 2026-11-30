@@ -4,6 +4,7 @@ import {
   ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet,
   Text, TextInput, View,
 } from 'react-native';
+import { councilHost } from '../../modules/council-host';
 import { useTheme } from '../components/styles';
 import { AGENT_PRESETS, displayStyles, loadSavedSettings, loadSettings, saveSettings } from '../storage';
 import type { Settings } from '../storage';
@@ -15,6 +16,9 @@ export default function SettingsScreen() {
   const [settings, setSettings] = useState<Settings>();
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState('');
+  const [executorConnected, setExecutorConnected] = useState<boolean>();
+  const [executorBusy, setExecutorBusy] = useState(false);
+  const [executorFeedback, setExecutorFeedback] = useState('');
   const feedbackTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   useEffect(() => {
@@ -24,6 +28,16 @@ export default function SettingsScreen() {
       active = false;
       clearTimeout(feedbackTimer.current);
     };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void councilHost?.getExecutorStatus?.().then(value => {
+      if (active) setExecutorConnected(value);
+    }).catch(() => {
+      if (active) setExecutorFeedback('実行器の設定を読み込めませんでした');
+    });
+    return () => { active = false; };
   }, []);
 
   if (!settings) return <ActivityIndicator accessibilityLabel="読み込み中" color={colors.accent} style={styles.loading} />;
@@ -64,6 +78,22 @@ export default function SettingsScreen() {
     }
   }
 
+  async function updateExecutor(clear: boolean) {
+    if (executorBusy || !councilHost?.claimExecutor || !councilHost.clearExecutorToken) return;
+    setExecutorBusy(true);
+    setExecutorFeedback('');
+    try {
+      if (clear) await councilHost.clearExecutorToken();
+      else await councilHost.claimExecutor();
+      setExecutorConnected(!clear);
+      setExecutorFeedback('内蔵ファサードの次回起動時に反映されます');
+    } catch {
+      setExecutorFeedback(clear ? 'トークンを削除できませんでした' : '実行器とペアリングできませんでした');
+    } finally {
+      setExecutorBusy(false);
+    }
+  }
+
   return (
     <KeyboardAvoidingView style={styles.screen} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.content}>
@@ -84,6 +114,21 @@ export default function SettingsScreen() {
           </Pressable>
           {!!feedback && <Text accessibilityLiveRegion="polite" style={ui.muted}>{feedback}</Text>}
         </View>
+
+        {councilHost?.getExecutorStatus && councilHost.claimExecutor && councilHost.clearExecutorToken && (
+          <View style={ui.card}>
+            <Text accessibilityRole="header" style={ui.title}>実行器</Text>
+            <Text accessibilityLiveRegion="polite" style={ui.muted}>
+              {executorConnected === undefined ? '接続状態を取得中' : executorConnected ? 'トークン取得済み' : '未接続'}
+            </Text>
+            <Pressable accessibilityRole="button" disabled={executorBusy || executorConnected === undefined}
+              style={[ui.button, (executorBusy || executorConnected === undefined) && ui.disabled]}
+              onPress={() => void updateExecutor(executorConnected === true)}>
+              <Text style={[ui.label, ui.buttonText]}>{executorConnected ? 'トークンを削除' : '実行器とペアリング'}</Text>
+            </Pressable>
+            {!!executorFeedback && <Text accessibilityLiveRegion="polite" style={ui.muted}>{executorFeedback}</Text>}
+          </View>
+        )}
 
         <View style={ui.card}>
           <Text accessibilityRole="header" style={ui.title}>呼び出すエージェント</Text>

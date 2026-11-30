@@ -9,11 +9,16 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.io.File
 import java.io.FileNotFoundException
+import java.net.HttpURLConnection
+import java.net.Proxy
+import java.net.URL
 import java.security.SecureRandom
+import org.json.JSONObject
 
 internal object CouncilHost {
   const val HOST = "127.0.0.1"
   const val PORT = 8790
+  const val EXECUTOR_URL = "http://127.0.0.1:8791"
 
   data class Status(
     val state: String = "stopped",
@@ -64,6 +69,54 @@ internal object CouncilHost {
       return token
     }
   }
+
+  private fun executorTokenFile(context: Context) =
+    AtomicFile(File(context.noBackupFilesDir, "council-executor-token"))
+
+  @Synchronized
+  fun executorToken(context: Context): String? = try {
+    executorTokenFile(context).readFully().toString(Charsets.UTF_8).takeIf { it.isNotBlank() }
+  } catch (_: FileNotFoundException) {
+    null
+  }
+
+  @Synchronized
+  fun claimExecutor(context: Context) {
+    if (executorToken(context) != null) return
+    val connection = URL("$EXECUTOR_URL/pairing/claim").openConnection(Proxy.NO_PROXY) as HttpURLConnection
+    val token = try {
+      connection.requestMethod = "POST"
+      connection.connectTimeout = 3000
+      connection.readTimeout = 3000
+      connection.instanceFollowRedirects = false
+      connection.useCaches = false
+      check(connection.responseCode == HttpURLConnection.HTTP_OK) { "Executor claim failed" }
+      connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+        val value = JSONObject(reader.readText()).opt("token")
+        check(value is String && value.isNotBlank()) { "Invalid executor claim response" }
+        value
+      }
+    } finally {
+      connection.disconnect()
+    }
+
+    val file = executorTokenFile(context)
+    val output = file.startWrite()
+    try {
+      output.write(token.toByteArray(Charsets.UTF_8))
+      file.finishWrite(output)
+    } catch (error: Exception) {
+      file.failWrite(output)
+      throw error
+    }
+    check(executorToken(context) == token) { "Unable to save executor token" }
+  }
+
+  @Synchronized
+  fun clearExecutorToken(context: Context) {
+    executorTokenFile(context).delete()
+    check(executorToken(context) == null) { "Unable to delete executor token" }
+  }
 }
 
 class CouncilHostModule : Module() {
@@ -96,5 +149,8 @@ class CouncilHostModule : Module() {
     }
 
     AsyncFunction("getToken") { CouncilHost.token(context) }
+    AsyncFunction("getExecutorStatus") { CouncilHost.executorToken(context) != null }
+    AsyncFunction("claimExecutor") { CouncilHost.claimExecutor(context) }
+    AsyncFunction("clearExecutorToken") { CouncilHost.clearExecutorToken(context) }
   }
 }

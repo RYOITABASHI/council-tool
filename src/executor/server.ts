@@ -1,11 +1,14 @@
 import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { runCliProcess } from '../drivers/index.js';
 import { resolveCliConfigs, resolveExecutionBounds } from '../http/cli-config.js';
+import { createPairing, isClaimRequestAllowed, pairingBaseUrl } from '../http/pairing.js';
 
 const HOST = '127.0.0.1';
+const PORT = 8791;
 const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
 const executionError = { disposition: 'execution_error', stdout: '', stderr_tail: '' };
 
@@ -43,9 +46,23 @@ export function createExecutorServer(env: NodeJS.ProcessEnv = process.env) {
   const expectedAuthorization = Buffer.from(`Bearer ${token}`);
   const configs = resolveCliConfigs(env);
   const bounds = resolveExecutionBounds(env);
+  const pairing = createPairing({
+    COUNCIL_HOME: resolve(env.COUNCIL_HOME ?? join(homedir(), '.council-tool'), 'executor'),
+    COUNCIL_PAIRING_ARM: env.COUNCIL_EXECUTOR_PAIRING_ARM,
+  }, token);
 
-  return createServer(async (request, response) => {
+  const server = createServer(async (request, response) => {
     if (request.method === 'GET' && request.url === '/health') return sendJson(response, 200, { ok: true });
+    if (request.method === 'POST' && request.url === '/pairing/claim' &&
+        isClaimRequestAllowed(request) && pairing.claim()) {
+      const address = server.address();
+      const bound = address !== null && typeof address === 'object' ? address : null;
+      const baseUrl = pairingBaseUrl(bound, {
+        COUNCIL_HTTP_HOST: HOST, COUNCIL_HTTP_PORT: env.COUNCIL_EXECUTOR_PORT?.trim() || String(PORT),
+      });
+      response.setHeader('cache-control', 'no-store');
+      return sendJson(response, 200, { baseUrl, token });
+    }
     if (request.method !== 'POST' || request.url !== '/execute') return sendJson(response, 404, executionError);
     const authorization = Buffer.from(request.headers.authorization ?? '');
     if (authorization.length !== expectedAuthorization.length ||
@@ -80,12 +97,13 @@ export function createExecutorServer(env: NodeJS.ProcessEnv = process.env) {
       return sendJson(response, 200, executionError);
     }
   });
+  return server;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
     const server = createExecutorServer();
-    const port = Number(process.env.COUNCIL_EXECUTOR_PORT?.trim() || 8791);
+    const port = Number(process.env.COUNCIL_EXECUTOR_PORT?.trim() || PORT);
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new Error('COUNCIL_EXECUTOR_PORT must be an integer from 1 to 65535');
     }

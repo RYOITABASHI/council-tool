@@ -1,3 +1,6 @@
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import { Readable } from 'node:stream';
 import { connectOverStreams } from './http-stream.js';
@@ -7,14 +10,14 @@ import { createExecutorServer } from '../src/executor/server.js';
 
 const url = 'http://127.0.0.1:8791';
 
-function stubExecutor(server: Server) {
+function stubExecutor(server: Server, remoteAddress = '127.0.0.1') {
   vi.stubGlobal('fetch', (input: URL | string, init?: RequestInit) => {
     const { pathname } = new URL(input);
     const body = typeof init?.body === 'string' ? init.body : '';
     return new Promise<Response>((resolve, reject) => {
       const request = httpRequest({
         path: pathname, method: init?.method,
-        createConnection: () => connectOverStreams(server),
+        createConnection: () => connectOverStreams(server, remoteAddress),
         headers: { ...init?.headers, connection: 'close', 'content-length': Buffer.byteLength(body) },
         ...(init?.signal && { signal: init.signal }),
       }, response => resolve(new Response(Readable.toWeb(response) as ReadableStream<Uint8Array>, {
@@ -91,4 +94,64 @@ test('executor enforces timeout and returns only the stderr tail on CLI failure'
   expect(await post({ ...request, kind: 'claude' })).toEqual({
     disposition: 'execution_error', stdout: '', stderr_tail: 'x'.repeat(4092) + 'TAIL',
   });
+});
+
+test('executor claim enforces the same request guards as facade pairing', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'council-executor-'));
+  try {
+    const env = { COUNCIL_HOME: home, COUNCIL_EXECUTOR_TOKEN: token, COUNCIL_EXECUTOR_PAIRING_ARM: '1' };
+    const post = (path: string, headers: Record<string, string>) =>
+      fetch(url + path, { method: 'POST', headers });
+    const armed = createExecutorServer(env);
+    const local = { host: '127.0.0.1:8791' };
+
+    for (const [remoteAddress, headers] of [
+      ['192.0.2.1', local],
+      ['127.0.0.1', { host: 'other.example' }],
+      ['127.0.0.1', { ...local, origin: 'http://localhost' }],
+      ['127.0.0.1', { ...local, 'sec-fetch-site': 'same-origin' }],
+    ] as const) {
+      stubExecutor(armed, remoteAddress);
+      const unknown = await post('/unknown', headers);
+      const denied = await post('/pairing/claim', headers);
+      expect(denied.status).toBe(unknown.status);
+      expect(await denied.json()).toEqual(await unknown.json());
+    }
+
+    stubExecutor(createExecutorServer({ ...env, COUNCIL_EXECUTOR_PAIRING_ARM: '0', COUNCIL_PAIRING_ARM: '1' }));
+    expect((await post('/pairing/claim', local)).status).toBe(404);
+    stubExecutor(armed);
+    expect((await post('/pairing/claim', local)).status).toBe(200);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('executor persists a single claim across servers and token rotations', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'council-executor-'));
+  const env = { COUNCIL_HOME: home, COUNCIL_EXECUTOR_PAIRING_ARM: '1', COUNCIL_EXECUTOR_TOKEN: token };
+  function claim(server: Server) {
+    stubExecutor(server);
+    return fetch(url + '/pairing/claim', { method: 'POST', headers: { host: '127.0.0.1:8791' } });
+  }
+
+  try {
+    const first = createExecutorServer(env);
+    const second = createExecutorServer(env);
+    vi.spyOn(first, 'address').mockReturnValue({ address: '127.0.0.1', family: 'IPv4', port: 18991 });
+    vi.spyOn(second, 'address').mockReturnValue({ address: '127.0.0.1', family: 'IPv4', port: 18991 });
+    const replies = await Promise.all([claim(first), claim(second)]);
+    expect(replies.map(reply => reply.status).sort()).toEqual([200, 404]);
+    expect(await replies.find(reply => reply.status === 200)!.json()).toEqual({ baseUrl: 'http://127.0.0.1:18991', token });
+    const dir = join(home, 'executor', 'pairing-claimed');
+    const records = await readdir(dir);
+    expect(records).toHaveLength(1);
+    expect(records[0]).not.toContain(token);
+    expect(await readFile(join(dir, records[0]), 'utf8')).not.toContain(token);
+    expect((await claim(createExecutorServer(env))).status).toBe(404);
+    expect((await claim(createExecutorServer({ ...env, COUNCIL_EXECUTOR_TOKEN: 'rotated-token' }))).status).toBe(200);
+    expect((await claim(createExecutorServer(env))).status).toBe(404);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });

@@ -15,6 +15,9 @@ interface CouncilHostModule {
   start(): Promise<void>;
   stop(): Promise<void>;
   getToken(): Promise<string>;
+  getExecutorStatus?(): Promise<boolean>;
+  claimExecutor?(): Promise<void>;
+  clearExecutorToken?(): Promise<void>;
 }
 
 export const councilHost = Platform.OS === 'android'
