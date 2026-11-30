@@ -15,6 +15,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.URL
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 class CouncilHostService : Service() {
@@ -66,6 +67,7 @@ class CouncilHostService : Service() {
   private fun supervise() {
     var status = CouncilHost.Status(state = "starting")
     try {
+      importCouncilStore()
       while (!Thread.currentThread().isInterrupted) {
         var child: Process? = null
         var ready: File? = null
@@ -108,6 +110,64 @@ class CouncilHostService : Service() {
       }
     } catch (_: InterruptedException) {
       Thread.currentThread().interrupt()
+    }
+  }
+
+  private fun importCouncilStore() {
+    val home = File(filesDir, "council-home")
+    var temporary: File? = null
+    var backup: File? = null
+    var installed = false
+    try {
+      val external = getExternalFilesDir(null) ?: return
+      val staging = File(external, "council-migration")
+      if (!staging.exists() || !File(staging, "manifest.json").exists()) return
+
+      val importDir = File(filesDir, "council-home-import-${UUID.randomUUID()}")
+      check(importDir.mkdir()) { "Unable to create the temporary Council store" }
+      temporary = importDir
+      Log.i(TAG, "Copying staged Council store to ${importDir.name}")
+      check(staging.copyRecursively(importDir, overwrite = true)) { "Unable to copy the staged Council store" }
+
+      if (home.exists()) {
+        val entries = checkNotNull(home.list()) { "Unable to list the current Council store" }
+        if (entries.isNotEmpty()) {
+          val backups = checkNotNull(filesDir.listFiles { file ->
+            file.name.startsWith("council-home-backup-")
+          }) { "Unable to list Council store backups" }
+          for (older in backups) {
+            Log.i(TAG, "Removing older Council store backup ${older.name}")
+            check(older.deleteRecursively()) { "Unable to remove Council store backup ${older.name}" }
+          }
+          val destination = File(filesDir, "council-home-backup-${System.currentTimeMillis()}")
+          Log.i(TAG, "Moving current Council store to ${destination.name}")
+          check(home.renameTo(destination)) { "Unable to back up the current Council store" }
+          backup = destination
+        }
+      }
+
+      Log.i(TAG, "Installing staged Council store")
+      check(importDir.renameTo(home)) { "Unable to install the staged Council store" }
+      installed = true
+      Log.i(TAG, "Removing consumed Council migration staging directory")
+      check(staging.deleteRecursively()) { "Unable to remove the consumed Council migration staging directory" }
+      Log.i(TAG, "Council store migration complete")
+    } catch (error: Exception) {
+      Log.w(TAG, "Council store migration failed", error)
+      if (!installed) {
+        backup?.let { previous ->
+          if (previous.renameTo(home)) {
+            Log.i(TAG, "Restored the previous Council store")
+          } else {
+            Log.e(TAG, "Unable to restore the previous Council store from ${previous.name}")
+          }
+        }
+        temporary?.let { directory ->
+          if (!directory.deleteRecursively()) {
+            Log.w(TAG, "Unable to remove temporary Council store ${directory.name}")
+          }
+        }
+      }
     }
   }
 
