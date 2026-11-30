@@ -829,7 +829,8 @@ function MeetingView({ fixture, meetingId, updatedAt }: { fixture: boolean; meet
             <>
               {/* What the decision applies to and what each choice does (facts of the facade's approve route). */}
               <Text style={ui.muted}>承認の対象は直前の統合案です。</Text>
-              <Text style={ui.muted}>承認：会議は完了として終了 ／ 却下：会議は却下として終了（再議論にはなりません）</Text>
+              <Text style={ui.muted}>承認すると、会議は完了として終了します。</Text>
+              <Text style={ui.muted}>却下すると、会議は却下として終了します（再議論にはなりません）。</Text>
               <View style={styles.controls}>
                 <Pressable accessibilityRole="button" accessibilityHint="直前の統合案を承認し、会議を完了として終了します"
                   disabled={writeBusy} onPress={() => confirmApproval('approve')}
@@ -929,9 +930,9 @@ function MeetingView({ fixture, meetingId, updatedAt }: { fixture: boolean; meet
           )}
           {canMention && seatId !== undefined && (
             <View style={styles.addresseeRow}>
-              <Text numberOfLines={1} style={[ui.chip, { color: colors.mention, backgroundColor: colors.mentionBackground }]}>
-                宛先 @{seatId}
-              </Text>
+              <View style={[styles.chipBox, { backgroundColor: colors.mentionBackground }]}>
+                <Text style={[styles.chipText, { color: colors.mention }]}>宛先 @{seatId}</Text>
+              </View>
               {explicitSeat !== undefined && (
                 <Pressable accessibilityRole="button" accessibilityLabel="宛先を解除" hitSlop={8}
                   onPress={() => setAddressee(undefined)}>
@@ -1008,8 +1009,15 @@ const styles = StyleSheet.create({
   error: { textAlign: 'center' },
   pinnedResult: {
     width: '100%', maxWidth: 800, alignSelf: 'center', paddingHorizontal: 12, paddingVertical: 4, gap: 4,
+    // Never let the screen's flex column compress the pinned block: its texts were
+    // clipped mid-sentence when the column squeezed it.
+    flexShrink: 0,
   },
   composerStatus: { fontSize: 12, paddingHorizontal: 8 },
+  // Same View-wrapped chip pattern as StateBanner: a bare Text chip ellipsized
+  // (「宛先 @codex-b」 rendered as 「宛先 @cod…」) in the theme font.
+  chipBox: { borderRadius: 12, paddingHorizontal: 8, paddingVertical: 2, overflow: 'hidden' },
+  chipText: { fontSize: 12, lineHeight: lineHeightFor(12) },
   typing: { fontStyle: 'italic' },
   composer: {},
   sheet: {
