@@ -930,7 +930,7 @@ function MeetingView({ fixture, meetingId, updatedAt }: { fixture: boolean; meet
           )}
           {canMention && seatId !== undefined && (
             <View style={styles.addresseeRow}>
-              <View style={[styles.chipBox, { backgroundColor: colors.mentionBackground }]}>
+              <View style={[styles.chipBox, { backgroundColor: colors.mentionBackground, minWidth: 24 + (seatId.length + 3) * 11 }]}>
                 <Text style={[styles.chipText, { color: colors.mention }]}>宛先 @{seatId}</Text>
               </View>
               {explicitSeat !== undefined && (
@@ -1019,7 +1019,7 @@ const styles = StyleSheet.create({
   // clipping and wider padding, so an under-measured tail glyph spills into the
   // padding instead of being cut.
   chipBox: { borderRadius: 12, paddingHorizontal: 10, paddingVertical: 2 },
-  chipText: { fontSize: 12, lineHeight: lineHeightFor(12), fontWeight: '700' },
+  chipText: { fontSize: 12, lineHeight: lineHeightFor(12), fontWeight: '700', width: '100%', textAlign: 'center' },
   typing: { fontStyle: 'italic' },
   composer: {},
   sheet: {

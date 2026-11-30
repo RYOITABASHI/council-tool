@@ -18,10 +18,11 @@ export function StateBanner({ state, canApprove = false }: { state: MeetingState
   const awaiting = state === 'AWAITING_APPROVAL';
   const warning = awaiting || state === 'GATE' || state === 'BARRIER';
   const danger = state === 'REJECTED';
-  // The chip is a View carrying the box style with a plain Text inside. In row
-  // layouts the theme font under-measures shrink-wrapped text, so the box is
-  // sized from the label length instead of the measured text width: measured
-  // sizing clipped the last glyph (「承認待ち」 rendered as 「承認待」).
+  // The chip is a View carrying the box style with a plain Text inside. With the
+  // device font in use, shrink-wrapped text in row layouts loses its last glyph
+  // (「承認待ち」 rendered as 「承認待」) while text laid out at a known width —
+  // buttons, list headers — renders fully. So the box is sized from the label
+  // length and the Text is given the box's full width, never a measured width.
   const backgroundColor = warning ? colors.amberBackground : danger ? colors.redBackground : colors.pale;
   const color = warning ? colors.amber : danger ? colors.red : colors.ink;
   const label = labels[state];
@@ -38,5 +39,5 @@ export function StateBanner({ state, canApprove = false }: { state: MeetingState
 const styles = StyleSheet.create({
   banner: { alignItems: 'center' },
   chipBox: { borderRadius: 12, paddingHorizontal: 8, paddingVertical: 2, alignItems: 'center' },
-  chipText: { fontSize: 12, lineHeight: lineHeightFor(12), fontWeight: '700' },
+  chipText: { fontSize: 12, lineHeight: lineHeightFor(12), fontWeight: '700', width: '100%', textAlign: 'center' },
 });
