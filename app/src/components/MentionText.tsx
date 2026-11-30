@@ -36,7 +36,7 @@ export function MentionText({ text, seatIds, style, noHighlight = false, numberO
   return (
     <Text selectable style={style} numberOfLines={numberOfLines} ellipsizeMode="tail" onTextLayout={onTextLayout}>
       {parts.map((part, index) => typeof part === 'string' ? part : (
-        <Text key={index} style={noHighlight ? { fontWeight: '600' } : {
+        <Text key={index} style={noHighlight ? { fontWeight: '700' } : {
           color: colors.mention, backgroundColor: colors.mentionBackground, fontWeight: '600',
         }}>{part.raw}</Text>
       ))}
