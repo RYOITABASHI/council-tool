@@ -6,9 +6,8 @@ import {
 import { FacadeError, facadeErrorMessages, fetchMeeting, fetchMeetings } from '../api';
 import type { FacadeErrorKind } from '../api';
 import { ChatHeader, HeaderIcon } from '../components/ChatHeader';
-import { LogoMark, seatColor, seatInitials, seatMarks } from '../components/SeatAvatar';
+import { SeatAvatar, SeatRosterProvider } from '../components/SeatAvatar';
 import type { RosterSeat } from '../components/SeatAvatar';
-import { logoDiscs } from '../components/logos/paths';
 import { statementLead } from '../components/statementLead';
 import { formatTime, lineHeightFor, useTheme } from '../components/styles';
 import { loadFixtureMeeting, loadFixtureMeetings } from '../fixtures';
@@ -17,19 +16,6 @@ import { getMeetingSeenTimes, loadSettings } from '../storage';
 import { isPacketKind } from '../types';
 import type { MeetingData, MeetingState, MeetingSummary } from '../types';
 
-type Tone = 'accentText' | 'amber' | 'red' | 'blue' | 'violet';
-const badges: Record<MeetingState, { label: string; tone: Tone }> = {
-  APPROVED: { label: '承認済み', tone: 'accentText' },
-  AWAITING_APPROVAL: { label: '承認待ち', tone: 'red' },
-  REJECTED: { label: '却下', tone: 'red' },
-  OPEN: { label: '進行中', tone: 'blue' },
-  CREATED: { label: '進行中', tone: 'blue' },
-  GATE: { label: 'ゲート', tone: 'violet' },
-  SYNTHESIZING: { label: '統合中', tone: 'blue' },
-  BARRIER: { label: 'バリア', tone: 'amber' },
-};
-
-// Slack-like channel sections: what needs the owner first, then live work, then the archive.
 type Group = 'awaiting' | 'active' | 'done';
 const groupTitles: Record<Group, string> = { awaiting: '承認待ち', active: '進行中', done: '完了' };
 function groupOf(state: MeetingState): Group {
@@ -88,135 +74,61 @@ type Rosters = Record<string, readonly RosterSeat[] | undefined>;
 type Section = { key: Group; title: string; data: MeetingSummary[] };
 
 
-/**
- * Where a cell's suffix badge goes, relative to the cell's padding box: centred on the cell's point
- * nearest the collage's centre and clamped inside the cell, so the badge always lies well inside the
- * circular crop (its farthest corner stays within the circle). A tall half cell puts it below the
- * mark instead; in a quarter cell it only overlaps the mark's inner corner, never its centre. A lone seat fills the whole circle, so
- * its badge sits a sixth of the way toward the lower right instead of covering the mark's centre.
- */
-function badgeOffset(column: number, columns: number, row: number, rows: number, badge: number, inset: number) {
-  const width = avatarSize / columns;
-  const height = avatarSize / rows;
-  const centre = avatarSize / 2;
-  const left = column * width;
-  const top = row * height;
-  const nearest = { x: Math.min(Math.max(centre, left), left + width), y: Math.min(Math.max(centre, top), top + height) };
-  const target = columns === 1 && rows === 1
-    ? { x: centre + avatarSize / 6, y: centre + avatarSize / 6 }
-    // A tall half cell (two seats): below the mark, on the inner edge, so it never covers the mark.
-    : height > width ? { x: nearest.x, y: top + height * 0.75 }
-    : nearest;
-  const clamp = (value: number, max: number) => Math.min(Math.max(value, 0), max);
-  return {
-    left: clamp(target.x - left - inset - badge / 2, width - 2 * inset - badge),
-    top: clamp(target.y - top - inset - badge / 2, height - 2 * inset - badge),
-  };
-}
+const avatarSize = 48;
 
 function GroupAvatar({ seatIds, roster }: { seatIds: string[]; roster?: readonly RosterSeat[] }) {
   const { colors } = useTheme();
-  const seats = seatIds.slice(0, 4);
-  // Group the visible seats in display order, using any roles available from the meeting roster.
-  const marks = seatMarks(seats.map(seat_id => roster?.find(seat => seat.seat_id === seat_id) ?? { seat_id }));
-  // LINE renders a member collage inside one circle when a group has no picture.
-  const columns = seats.length <= 1 ? [seats] : seats.length === 2 ? [[seats[0]], [seats[1]]]
-    : seats.length === 3 ? [[seats[0]], [seats[1], seats[2]]] : [[seats[0], seats[2]], [seats[1], seats[3]]];
-  const size = seats.length <= 1 ? 22 : seats.length === 2 ? 17 : 14;
-  const cell = seats.length <= 1 ? avatarSize : avatarSize / 2;
+  const seat = seatIds[0];
+  if (!seat) return <View aria-hidden style={[styles.emptyAvatar, { backgroundColor: colors.pale }]} />;
+
   return (
-    <View style={[styles.avatar, { backgroundColor: colors.pale }]} aria-hidden>
-      {columns.map((column, x) => (
-        <View key={x} style={[styles.avatarColumn, x > 0 && { borderLeftColor: colors.listSurface, borderLeftWidth: 1 }]}>
-          {column.map((id, y) => {
-            const initials = seatInitials(id);
-            // Two-character initials (codex-a → Ca) get a smaller face so they fit a quarter cell.
-            const fontSize = Array.from(initials).length > 1 ? Math.round(size * 0.8) : size;
-            const { logo, tag: suffix } = marks.get(id) ?? {};
-            const ring = suffix !== undefined ? seatColor(id) : undefined;
-            const badge = Math.max(10, Math.round(cell * (seats.length <= 1 ? 0.3 : 0.42)));
-            return (
-              <View key={id} style={[styles.avatarCell, { backgroundColor: logo ? logoDiscs[logo] : seatColor(id) },
-                ring !== undefined && { borderWidth: ringWidth, borderColor: ring },
-                y > 0 && { borderTopColor: colors.listSurface, borderTopWidth: 1 }]}>
-                {/* Same grammar as the meeting avatar: the white mark on the provider's disc; seats sharing
-                    a mark add a ring and a distinguisher badge (suffix, else position) in the seat's own colour. */}
-                {logo ? (
-                  <>
-                    <LogoMark name={logo} size={Math.round(cell * (ring ? 0.44 : 0.5))} />
-                    {/* The badge overlays the cell (see badgeOffset) instead of sharing its width with the
-                        mark, so even a quarter cell (about 22dp inside) never squeezes the suffix. Decorative
-                        (the collage is hidden from screen readers), so it keeps its size at large
-                        font scales rather than outgrowing the cell. */}
-                    {suffix !== undefined && ring !== undefined && (
-                      <View style={[styles.cellBadge, { minWidth: badge, height: badge, borderRadius: badge / 2, backgroundColor: ring },
-                        badgeOffset(x, columns.length, y, column.length, badge, ringWidth)]}>
-                        <Text numberOfLines={1} allowFontScaling={false} style={[styles.cellSuffix, { color: colors.avatarInk,
-                          fontSize: Math.max(7, Math.round(badge * 0.62)) }]}>{suffix}</Text>
-                      </View>
-                    )}
-                  </>
-                ) : (
-                  <Text numberOfLines={1} style={[styles.avatarInitial, { color: colors.avatarInk, fontSize }]}>
-                    {initials}
-                  </Text>
-                )}
-              </View>
-            );
-          })}
-        </View>
-      ))}
-    </View>
+    <SeatRosterProvider seats={roster ?? []}>
+      <SeatAvatar seat={seat} size={avatarSize} />
+    </SeatRosterProvider>
   );
 }
 
-function StatePill({ state }: { state: MeetingState }) {
-  const { colors } = useTheme();
-  const badge = Object.hasOwn(badges, state) ? badges[state] : undefined;
-  const background = badge?.tone === 'amber' ? colors.amberBackground
-    : badge?.tone === 'red' ? colors.redBackground : colors.pale;
-  return (
-    <Text numberOfLines={1}
-      style={[styles.pill, { backgroundColor: background, color: badge ? colors[badge.tone] : colors.muted }]}>
-      {badge?.label ?? state}
-    </Text>
-  );
-}
-
-function SessionRow({ meeting, source, preview, roster, seenAt }: {
-  meeting: MeetingSummary; source: Source; preview?: Preview; roster?: readonly RosterSeat[]; seenAt?: number;
+function SessionRow({ meeting, source, preview, roster, seenAt, unreadCount }: {
+  meeting: MeetingSummary; source: Source; preview?: Preview; roster?: readonly RosterSeat[];
+  seenAt?: number; unreadCount?: number;
 }) {
   const { colors, ui } = useTheme();
   const updatedAt = meeting.updated_at || meeting.created_at;
   const timestamp = meetingDate(updatedAt);
   const hasNew = seenAt !== undefined && Date.parse(updatedAt) > seenAt;
+  const awaitingApproval = meeting.meeting_state === 'AWAITING_APPROVAL';
   const seatPreview = meeting.seat_ids.join('・');
+  const newCount = hasNew ? Math.max(1, unreadCount ?? 0) : 0;
+
   return (
-    <Pressable accessibilityRole="button" accessibilityHint={hasNew ? '新着あり' : undefined}
+    <Pressable accessibilityRole="button" accessibilityHint={newCount ? `新着${newCount}件` : undefined}
       onPress={() => router.push({
         pathname: '/meeting', params: { source, meetingId: meeting.meeting_id, updatedAt },
       })}
-      style={({ pressed }) => [styles.row, { backgroundColor: pressed ? colors.pressed : colors.listSurface }]}>
+      style={({ pressed }) => [styles.row, {
+        backgroundColor: pressed ? colors.pressed : colors.listSurface, borderBottomColor: colors.border,
+      }]}>
       <GroupAvatar seatIds={meeting.seat_ids} roster={roster} />
       <View style={styles.details}>
-        {/* Title (with its seat count) and preview fill the row and end in "…" when too long. */}
-        <Text numberOfLines={1} style={[ui.body, styles.topic]}>
-          {meeting.topic}
-          {meeting.seat_ids.length > 1 && <Text>{` (${meeting.seat_ids.length})`}</Text>}
-        </Text>
-        {/* LINE's talk list: the preview runs to two grey lines. */}
-        <Text numberOfLines={2} style={[ui.muted, styles.preview]}>
-          {preview ? `${preview.seat ? `${preview.seat}：` : ''}${preview.text}` : seatPreview}
-        </Text>
-      </View>
-      {/* Time over state, LINE-style. The column is as wide as its wider item and the time stretches
-          across it, so the time is never boxed to its exact measured width. */}
-      <View style={styles.side}>
-        <View style={styles.rowTime}>
-          {hasNew && <View style={[styles.unreadDot, { backgroundColor: colors.accentText }]} />}
+        <View style={styles.line}>
+          <Text numberOfLines={1} style={[ui.body, styles.lineText, styles.topic]}>{meeting.topic}</Text>
           {!!timestamp && <Text numberOfLines={1} style={[ui.muted, styles.timestamp]}>{timestamp}</Text>}
         </View>
-        <StatePill state={meeting.meeting_state} />
+        <View style={styles.line}>
+          <Text numberOfLines={1} style={[ui.muted, styles.lineText, styles.preview]}>
+            {preview ? `${preview.seat ? `${preview.seat}：` : ''}${preview.text}` : seatPreview}
+          </Text>
+          {awaitingApproval && (
+            <View style={[styles.pill, { backgroundColor: colors.redBackground }]}>
+              <Text style={[styles.pillText, { color: colors.red }]}>承認待ち</Text>
+            </View>
+          )}
+          {newCount > 0 && (
+            <View aria-hidden style={[styles.pill, { backgroundColor: colors.accent }]}>
+              <Text style={[styles.pillText, { color: colors.onAccent }]}>{newCount}</Text>
+            </View>
+          )}
+        </View>
       </View>
     </Pressable>
   );
@@ -235,6 +147,7 @@ export default function SessionsScreen() {
   const [list, setList] = useState<SessionList>();
   const [previews, setPreviews] = useState<Previews>({});
   const [rosters, setRosters] = useState<Rosters>({});
+  const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
   const [error, setError] = useState<FacadeErrorKind>();
   const [loading, setLoading] = useState(true);
   const [useSamples, setUseSamples] = useState(false);
@@ -262,6 +175,7 @@ export default function SessionsScreen() {
           : new Map<string, number>();
         if (!focused) return;
         setList({ source, meetings, seen });
+        setUnreadCounts({});
         if (source === 'fixture') {
           const next: Previews = {};
           const nextRosters: Rosters = {};
@@ -279,6 +193,12 @@ export default function SessionsScreen() {
             void fetchMeeting(facadeUrl, token, id).then(data => {
               if (!focused) return;
               setPreviews(current => ({ ...current, [id]: latestPreview(data) }));
+              const seenAt = seen.get(id);
+              if (seenAt !== undefined) {
+                const count = data.packets.new_packets.filter(entry =>
+                  entry.packet_state.version === 'current' && Date.parse(entry.packet.header.created_at) > seenAt).length;
+                setUnreadCounts(current => ({ ...current, [id]: count }));
+              }
               setRosters(current => ({ ...current, [id]: data.state.seats }));
             }, () => {
               if (!focused) return;
@@ -338,10 +258,10 @@ export default function SessionsScreen() {
           sections={sectionsOf(list.meetings)}
           keyExtractor={item => item.meeting_id}
           renderItem={({ item }) => <SessionRow meeting={item} source={list.source} preview={previews[item.meeting_id]}
-            roster={rosters[item.meeting_id]} seenAt={list.seen.get(item.meeting_id)} />}
+            roster={rosters[item.meeting_id]} seenAt={list.seen.get(item.meeting_id)} unreadCount={unreadCounts[item.meeting_id]} />}
           renderSectionHeader={({ section }) => (
             <Text accessibilityRole="header" style={[ui.muted, styles.sectionTitle, { backgroundColor: colors.listSurface }]}>
-              {section.title}  {section.data.length}
+              {section.title}
             </Text>
           )}
           stickySectionHeadersEnabled={false}
@@ -361,37 +281,23 @@ export default function SessionsScreen() {
   );
 }
 
-const avatarSize = 54;
-/** Ring around a sibling seat's collage cell. */
-const ringWidth = 2;
-
 const styles = StyleSheet.create({
-  rowTime: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 5 },
-  unreadDot: { width: 7, height: 7, borderRadius: 4 },
   screen: { flex: 1 },
-  list: { width: '100%', maxWidth: 800, alignSelf: 'center', paddingBottom: 8 },
-  sectionTitle: { fontSize: 12, fontWeight: '600', paddingHorizontal: 18, paddingTop: 14, paddingBottom: 4 },
-  // LINE talk list: row padding about 12, avatar 54 circle, title 16, preview 14 grey (two lines),
-  // time about 12 grey at the top right.
-  row: { flexDirection: 'row', alignItems: 'flex-start', gap: 14, paddingVertical: 12, paddingHorizontal: 16 },
-  avatar: { width: avatarSize, height: avatarSize, borderRadius: avatarSize / 2, overflow: 'hidden', flexDirection: 'row' },
-  avatarColumn: { flex: 1 },
-  avatarCell: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-  // Stretches across its cell, so the initials are never boxed to their exact measured width.
-  cellBadge: { position: 'absolute', alignItems: 'stretch', justifyContent: 'center', paddingHorizontal: 1 },
-  // Stretched across the badge (which has a minimum width), so the suffix is never boxed to an exact fit.
-  cellSuffix: { textAlign: 'center', fontWeight: '800', includeFontPadding: false },
-  avatarInitial: { alignSelf: 'stretch', textAlign: 'center', fontWeight: '800', includeFontPadding: false },
-  details: { flex: 1, minWidth: 0, gap: 2, paddingTop: 3 },
-  side: { flexShrink: 0, alignItems: 'stretch', gap: 6, paddingTop: 5 },
-  topic: { fontSize: 16, fontWeight: '700', lineHeight: lineHeightFor(16) },
+  list: { paddingBottom: 8 },
+  sectionTitle: { fontSize: 12, fontWeight: '500', paddingHorizontal: 16, paddingTop: 12, paddingBottom: 4 },
+  row: {
+    flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 10, paddingHorizontal: 16,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  emptyAvatar: { width: avatarSize, height: avatarSize, borderRadius: avatarSize / 2 },
+  details: { flex: 1, minWidth: 0, gap: 3 },
+  line: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  lineText: { flex: 1, minWidth: 0 },
+  topic: { fontSize: 16, fontWeight: '600', lineHeight: lineHeightFor(16) },
   timestamp: { fontSize: 12, lineHeight: lineHeightFor(12), fontVariant: ['tabular-nums'], textAlign: 'right' },
   preview: { fontSize: 14, lineHeight: lineHeightFor(14) },
-  pill: {
-    textAlign: 'center',
-    overflow: 'hidden', borderRadius: 10, fontSize: 10.5, lineHeight: lineHeightFor(10.5), fontWeight: '600',
-    paddingHorizontal: 7, paddingVertical: 2,
-  },
+  pill: { minWidth: 20, alignItems: 'center', borderRadius: 999, paddingHorizontal: 6, paddingVertical: 2 },
+  pillText: { fontSize: 11, lineHeight: lineHeightFor(11), fontWeight: '600' },
   note: { textAlign: 'center', padding: 16 },
   status: { alignItems: 'center', padding: 20, gap: 12 },
   error: { textAlign: 'center' },

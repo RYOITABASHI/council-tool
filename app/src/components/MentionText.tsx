@@ -13,8 +13,9 @@ export function mentionedSeat(text: string, seatIds: readonly string[]): string 
 }
 
 /** Body text with `@seat` mentions highlighted Slack-style. */
-export function MentionText({ text, seatIds, style, numberOfLines, onTextLayout }: {
+export function MentionText({ text, seatIds, style, noHighlight = false, numberOfLines, onTextLayout }: {
   text: string; seatIds: readonly string[]; style?: StyleProp<TextStyle>;
+  noHighlight?: boolean;
   /** Cut at whole lines with a trailing "…" (the lead of a statement). */
   numberOfLines?: number;
   /** The measured line layout, so the caller can tell whether the text was cut. */
@@ -35,7 +36,7 @@ export function MentionText({ text, seatIds, style, numberOfLines, onTextLayout 
   return (
     <Text selectable style={style} numberOfLines={numberOfLines} ellipsizeMode="tail" onTextLayout={onTextLayout}>
       {parts.map((part, index) => typeof part === 'string' ? part : (
-        <Text key={index} style={{
+        <Text key={index} style={noHighlight ? { fontWeight: '600' } : {
           color: colors.mention, backgroundColor: colors.mentionBackground, fontWeight: '600',
         }}>{part.raw}</Text>
       ))}

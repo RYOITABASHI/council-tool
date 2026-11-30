@@ -15,13 +15,3 @@ export const logoPaths = {
 } as const;
 
 export type LogoName = keyof typeof logoPaths;
-
-/**
- * Disc colours behind the white marks: OpenAI's Simple Icons brand hex, and Claude's (simple-icons
- * "claude", #D97757) for Anthropic, because Anthropic's own #191919 would vanish on the dark chat
- * backgrounds. Both keep the white mark at a graphic contrast of at least 3:1.
- */
-export const logoDiscs: Record<LogoName, string> = {
-  openai: '#412991',
-  anthropic: '#D97757',
-};
