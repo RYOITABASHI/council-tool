@@ -297,11 +297,11 @@ test('commits the input receipt with the answer even if the runner stops before 
   try {
     const execute = vi.fn().mockResolvedValueOnce('Optional answer').mockRejectedValueOnce(new Error('interrupted'));
     const first = new HostRunner(() => core, principal, execute);
-    const readPackets = vi.spyOn(core, 'get_packets');
+    const readContext = vi.spyOn(core, 'getSeatContext');
     await first.start(meeting_id);
     await vi.waitFor(async () => expect((await first.status(meeting_id)).phase).toBe('interrupted'), { timeout: 10_000 });
-    expect(readPackets.mock.calls).toHaveLength(2);
-    expect(readPackets.mock.calls.every(([, args]) => !Object.hasOwn(args as object, 'ack_packet_ids'))).toBe(true);
+    expect(readContext.mock.calls.map(([, target, mode]) => [target.seat_id, mode]))
+      .toEqual([['optional', 'deliver'], ['a', 'deliver']]);
   } finally {
     core.close();
   }
@@ -413,4 +413,62 @@ test('reports a chair gate timeout as interrupted and resumes', async () => {
     phase: 'awaiting_approval', detail: null,
   }));
   expect((await p.snapshot()).meeting_state).toBe('AWAITING_APPROVAL');
+});
+
+test('rebuilds the same seat context from disk and resumes only unresolved assignments', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'council-seat-context-'));
+  cleanups.push(() => rm(home, { recursive: true, force: true }));
+  const p = await pipeline({ home });
+  const assignment = { meeting_id: p.meeting_id, round: 'R1', seat_id: 'a' } as const;
+  let before;
+  try {
+    await p.open('R0');
+    await p.finishRound('R0');
+    await p.open('R1');
+    await p.core.post_message(principal, { meeting_id: p.meeting_id, body: { text: 'Operator note' } });
+    await p.submit('R1', 'optional');
+    const execute = vi.fn().mockRejectedValue(new Error('worker interrupted'));
+    const interrupted = new HostRunner(() => p.core, principal, execute);
+    await interrupted.resume(p.meeting_id);
+    await vi.waitFor(async () => expect((await interrupted.status(p.meeting_id)).detail).toContain('a failed in R1'));
+    before = await p.core.getSeatContext(principal, assignment);
+    expect(before.unfinished).toEqual([
+      { kind: 'seat', round: 'R1', seat_id: 'a' },
+      { kind: 'seat', round: 'R1', seat_id: 'b' },
+    ]);
+    expect(before.history).toEqual(expect.arrayContaining([
+      expect.objectContaining({ packet: expect.objectContaining({
+        header: expect.objectContaining({ round: 'R0', seat_id: 'optional' }),
+        body: { body: 'Answer from optional' },
+      }) }),
+      expect.objectContaining({
+        packet: expect.objectContaining({ body: { text: 'Operator note' } }),
+        origin: expect.objectContaining({ principal }),
+      }),
+    ]));
+    expect(before.history.some(({ packet }) =>
+      packet.header.round === 'R1' && packet.header.seat_id === 'optional')).toBe(false);
+  } finally {
+    p.core.close();
+  }
+
+  const reopened = createCore({ home, isHuman: id => id === principal || id === overview, clock });
+  cleanups.push(() => reopened.close());
+  expect(await reopened.getSeatContext(principal, assignment)).toEqual(before);
+  expect(await reopened.getSeatContext(principal, assignment)).toEqual(before);
+  const earlier = await reopened.getSeatContext(principal, {
+    meeting_id: p.meeting_id, round: 'R0', seat_id: 'optional',
+  });
+  expect(earlier.history.some(({ packet }) => packet.header.round === 'R1')).toBe(false);
+  expect(earlier.input).toBeNull();
+
+  const runner = new HostRunner(() => reopened, principal, p.execute);
+  await runner.reconcile([p.meeting_id]);
+  await runner.resume(p.meeting_id);
+  await vi.waitFor(async () => expect((await runner.status(p.meeting_id)).phase).toBe('awaiting_approval'));
+  expect(p.execute.mock.calls.map(([, prompt]) => prompt.split('\n')[0]).filter(line => line.includes('ラウンド:')))
+    .toEqual([
+      `会議: ${p.meeting_id} / ラウンド: R1 / 席: a`,
+      `会議: ${p.meeting_id} / ラウンド: R1 / 席: b`,
+    ]);
 });

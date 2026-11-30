@@ -5,6 +5,15 @@ export const CLI_PRESETS = {
     claude: { command: 'claude', args: ['-p'] },
     antigravity: { command: 'agy', args: ['-p'] },
 };
+export class CliExecutionError extends Error {
+    disposition;
+    constructor(disposition, message, options) {
+        super(message, options);
+        this.disposition = disposition;
+        this.name = 'CliExecutionError';
+    }
+}
+export const DEFAULT_EXECUTION_BOUNDS = { timeoutMs: 600000, outputLimitBytes: 4194304 };
 export function formatSeatPrompt({ meeting_id, round, seat_id }, packets) {
     const task = round === 'R0' ? '議題に回答してください。' : round === 'R1' ? '凍結された回答を批評してください。' :
         '議長が指定した論点の範囲で回答してください。';
@@ -25,15 +34,15 @@ export async function getSeatInput(assignment, call) {
         throw new Error('council.get_packets did not return seat input and delivery_epoch');
     }
     const packets = new_packets;
+    const receipt = { delivery_epoch, ack_packet_ids: packets.map(({ header }) => header.packet_id) };
     return {
+        receipt,
         prompt: formatSeatPrompt(assignment, packets),
         packets,
         notices: result.notices,
         async acknowledge() {
             if (packets.length > 0) {
-                return call('council.get_packets', {
-                    ...args, delivery_epoch, ack_packet_ids: packets.map(({ header }) => header.packet_id),
-                });
+                return call('council.get_packets', { ...args, ...receipt });
             }
         },
     };
@@ -42,69 +51,174 @@ function readAnswer(stdout) {
     const content = stdout.trim();
     if (!content)
         throw new Error('CLI returned an empty answer');
-    const json = /^```json[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(content)?.[1] ?? content;
+    let json = content;
+    if (/^```json[ \t]*\r?\n/i.test(stdout.trimStart())) {
+        const block = /^```json[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(content);
+        if (!block)
+            throw new CliExecutionError('unparseable_output', 'Malformed CLI JSON answer fence');
+        json = block[1];
+    }
+    else if (!content.startsWith('{')) {
+        return { body: stdout };
+    }
     let parsed;
     try {
         parsed = JSON.parse(json);
     }
-    catch {
-        return { body: stdout };
+    catch (cause) {
+        throw new CliExecutionError('unparseable_output', 'Invalid JSON in structured CLI answer', { cause });
     }
-    if (parsed === null || typeof parsed !== 'object' || !('body' in parsed || 'claims' in parsed)) {
-        return { body: stdout };
-    }
-    if (!('body' in parsed) || typeof parsed.body !== 'string' || !parsed.body.trim()) {
-        throw new Error('Structured CLI answer must have a nonempty string body');
+    if (parsed === null || typeof parsed !== 'object' || !('body' in parsed) ||
+        typeof parsed.body !== 'string' || !parsed.body.trim()) {
+        throw new CliExecutionError('unparseable_output', 'Structured CLI answer must have a nonempty string body');
     }
     if (!('claims' in parsed))
         return { body: parsed.body };
-    if (!Array.isArray(parsed.claims))
-        throw new Error('Structured CLI answer claims must be an array');
+    if (!Array.isArray(parsed.claims)) {
+        throw new CliExecutionError('unparseable_output', 'Structured CLI answer claims must be an array');
+    }
     const claims = parsed.claims.map((claim) => {
         if (claim === null || typeof claim !== 'object' || Array.isArray(claim)) {
-            throw new Error('Each CLI claim must be an object');
+            throw new CliExecutionError('unparseable_output', 'Each CLI claim must be an object');
         }
         const fields = {};
         for (const key of ['statement', 'reversal_condition']) {
             if (!Object.hasOwn(claim, key))
                 continue;
             const value = claim[key];
-            if (value !== null && typeof value !== 'string')
-                throw new Error(`CLI claim ${key} must be a string or null`);
+            if (value !== null && typeof value !== 'string') {
+                throw new CliExecutionError('unparseable_output', `CLI claim ${key} must be a string or null`);
+            }
             fields[key] = value;
         }
         return fields;
     });
     return { body: parsed.body, claims };
 }
-export function runCli(config, prompt) {
+export const CLI_STDERR_TAIL_BYTES = 4096;
+export async function runCli(config, prompt) {
+    const result = await runCliProcess(config, prompt);
+    if ('error' in result)
+        throw result.error;
+    return result.stdout;
+}
+export function runCliProcess(config, prompt) {
     const preset = CLI_PRESETS[config.kind];
     const command = config.command ?? preset.command;
     const args = config.args ?? preset.args;
-    return new Promise((resolve, reject) => {
-        const child = spawn(command, args, { cwd: config.cwd, stdio: 'pipe' });
-        let stdout = '';
-        let stderr = '';
-        let inputError;
-        child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
-        child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
-        child.stdin.on('error', (error) => { inputError = error; });
-        child.once('error', (error) => {
-            const message = error.code === 'ENOENT'
+    const { timeoutMs = DEFAULT_EXECUTION_BOUNDS.timeoutMs, outputLimitBytes = DEFAULT_EXECUTION_BOUNDS.outputLimitBytes } = config;
+    const deadline = performance.now() + timeoutMs;
+    return new Promise(resolve => {
+        let settled = false;
+        let timeoutTimer;
+        let killTimer;
+        let termination;
+        let stderr = Buffer.alloc(0);
+        function settle(result) {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(timeoutTimer);
+            clearTimeout(killTimer);
+            const stderrTail = stderr.toString('utf8');
+            resolve(typeof result === 'string' ? { stdout: result, stderrTail } : { error: result, stderrTail });
+        }
+        function startError(cause) {
+            const message = cause?.code === 'ENOENT'
                 ? `CLI executable not found or working directory missing: ${command}`
                 : `Could not start CLI: ${command}`;
-            reject(new Error(message, { cause: error }));
-        });
-        child.once('close', (code, signal) => {
-            if (code !== 0) {
-                const reason = signal ? `signal ${signal}` : `exit code ${code}`;
-                reject(new Error(`${command} failed with ${reason}${stderr.trim() ? `: ${stderr.trim()}` : ''}`));
+            settle(new CliExecutionError('execution_error', message, { cause }));
+        }
+        let child;
+        try {
+            child = spawn(command, args, { cwd: config.cwd, stdio: 'pipe', detached: true });
+        }
+        catch (cause) {
+            startError(cause);
+            return;
+        }
+        const group = child.pid === undefined ? undefined : -child.pid;
+        function signalGroup(signal) {
+            if (group === undefined)
+                return false;
+            try {
+                process.kill(group, signal);
+                return true;
             }
-            else if (inputError) {
-                reject(new Error(`Could not send the prompt to ${command}`, { cause: inputError }));
+            catch (error) {
+                // ESRCH is the only failure that confirms the group has exited.
+                return error.code !== 'ESRCH';
+            }
+        }
+        function terminate(error) {
+            if (settled || termination)
+                return;
+            termination = error;
+            clearTimeout(timeoutTimer);
+            signalGroup('SIGTERM');
+            killTimer = setTimeout(() => {
+                signalGroup('SIGKILL');
+                settle(error);
+            }, 5000);
+        }
+        function terminateForTimeout() {
+            terminate(new CliExecutionError('execution_timeout', `${command} exceeded its ${timeoutMs} ms execution timeout`));
+        }
+        function checkDeadline() {
+            const remaining = deadline - performance.now();
+            if (remaining <= 0) {
+                terminateForTimeout();
             }
             else {
-                resolve(stdout);
+                // Node clamps delays beyond the signed 32-bit range to 1 ms.
+                timeoutTimer = setTimeout(checkDeadline, Math.min(Math.ceil(remaining), 2147483647));
+            }
+        }
+        checkDeadline();
+        const stdout = [];
+        let stdoutBytes = 0;
+        let inputError;
+        child.stdout.on('data', (chunk) => {
+            if (settled || termination)
+                return;
+            stdoutBytes += chunk.length;
+            if (stdoutBytes > outputLimitBytes) {
+                terminate(new CliExecutionError('output_overflow', `${command} exceeded its ${outputLimitBytes}-byte stdout limit`));
+            }
+            else {
+                stdout.push(chunk);
+            }
+        });
+        child.stderr.on('data', (chunk) => {
+            const tail = chunk.subarray(-CLI_STDERR_TAIL_BYTES);
+            const previousBytes = CLI_STDERR_TAIL_BYTES - tail.length;
+            stderr = Buffer.concat([stderr.subarray(Math.max(0, stderr.length - previousBytes)), tail]);
+        });
+        child.stdin.on('error', (error) => { inputError = error; });
+        child.once('error', error => {
+            if (!settled && !termination)
+                startError(error);
+        });
+        child.once('close', (code, signal) => {
+            if (settled)
+                return;
+            if (!termination && performance.now() >= deadline)
+                terminateForTimeout();
+            if (termination) {
+                // Closed stdio does not imply that descendants in the group have exited.
+                if (!signalGroup(0))
+                    settle(termination);
+            }
+            else if (code !== 0 || signal) {
+                const reason = signal ? `signal ${signal}` : `exit code ${code}`;
+                const tail = stderr.toString('utf8').trim();
+                settle(new CliExecutionError('execution_error', `${command} failed with ${reason}${tail ? `: ${tail}` : ''}`));
+            }
+            else if (inputError) {
+                settle(new CliExecutionError('execution_error', `Could not send the prompt to ${command}`, { cause: inputError }));
+            }
+            else {
+                settle(Buffer.concat(stdout, stdoutBytes).toString('utf8'));
             }
         });
         child.stdin.end(prompt, 'utf8');

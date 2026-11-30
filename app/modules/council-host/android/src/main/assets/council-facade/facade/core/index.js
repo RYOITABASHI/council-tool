@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { bodySha } from '../packet/index.js';
 import { FileStore, requireClockEpoch, StorePresence, storePollIntervalMs, withStoreAccess } from '../store/index.js';
+import { buildSeatContext } from './context-bundle.js';
 import { compare, instant, systemClock } from './clock.js';
 import { absence, anySeat, append, audit, bound, checkOverride, currentRound, findPacket, findRound, findRow, findSeat, freeze, ok, open, pending, receptionDetail, sameSeatBinding, startRound, stateError, } from './meeting.js';
 import { answer } from './model.js';
 import { resolveMaterial, synthesis } from './synthesis.js';
 import { fail, mergeSetup, record, requireArgument, validate } from './validation.js';
-import { getPackets, getState } from './views.js';
+import { acknowledgeInput, getPackets, getState, inputPacketAllowed, packetIntact, runnerEvidence } from './views.js';
 function newDelivery(seat_id, epoch = 1) {
     return { seat_id, epoch, sent: [], ack: [], notices: [] };
 }
@@ -42,10 +43,12 @@ function used(m, seat) {
 const terminal = (m) => m.state === 'APPROVED' || m.state === 'REJECTED';
 const closedSeat = (state) => state === 'absent' || state === 'waived';
 const result = (packet) => ({ ...ok, packet_id: packet.header.packet_id, packet_sha: packet.header.packet_sha });
-function postNote(m, c, body) {
+function postNote(m, c, body, note) {
     const round = m.state === 'OPEN' && !anySeat(m, c.principal) ? currentRound(m)?.state.round : undefined;
-    return result(append(m, c.now, 'note', { round: null, seat_id: null, supersedes: null }, body, round === undefined ? {} : { heldFor: round }));
+    return result(append(m, c.now, 'note', { round: null, seat_id: null, supersedes: null }, body, { note, ...(round === undefined ? {} : { heldFor: round }) }));
 }
+// The call route decides attribution: only the facade's mention path is a human note.
+const chairNote = (c) => ({ origin: { kind: 'chair', principal: c.principal }, addressee: null });
 function submit(m, c, a, web) {
     const convenerTranscribing = web && m.convener === c.principal;
     if (!convenerTranscribing && !anySeat(m, c.principal))
@@ -372,9 +375,10 @@ export class Core {
             return Promise.reject({ code: 'invalid_argument' });
         }
         return this.enqueue(received => {
-            this.sweepBefore(received);
+            if (readOnly !== 'snapshot')
+                this.sweepBefore(received);
             const now = this.clock.now();
-            const position = ++this.position;
+            const position = readOnly === 'snapshot' ? this.position : ++this.position;
             let original;
             let next;
             let observedHuman;
@@ -411,6 +415,8 @@ export class Core {
                     (rawMeeting && principalId && (anySeat(rawMeeting, principalId) ||
                         rawMeeting.setup.human_participants.includes(principalId))) ? rawMeeting : undefined);
                 if (record(error) && typeof error.code === 'string') {
+                    if (readOnly === 'snapshot')
+                        throw error;
                     if (logMeeting) {
                         const copy = structuredClone(logMeeting);
                         audit(copy, now, name, error.code, error.detail);
@@ -430,10 +436,26 @@ export class Core {
                 }));
             const write = !readOnly && (name !== 'get_packets' || deliveryChanged);
             const changed = [...(next && write ? [next] : []), ...created];
-            if (changed.length || observedHuman !== undefined)
+            if (readOnly !== 'snapshot' && (changed.length || observedHuman !== undefined))
                 this.persist(changed, now, observedHuman);
             return structuredClone(output);
         });
+    }
+    deleteMeeting(principal, meetingId) {
+        const { id } = this.identity(principal);
+        return this.enqueue(() => {
+            const meeting = this.meetings.get(meetingId);
+            if (!meeting || (meeting.convener !== id && meeting.setup.chair.principal !== id))
+                fail('not_found');
+            if (this.store) {
+                if (!this.store.deleteMeeting)
+                    throw new Error('Council store does not support meeting deletion');
+                ++this.position;
+                this.store.deleteMeeting(meetingId, this.checkpoint(this.clock.now()));
+            }
+            this.meetings.delete(meetingId);
+            return { deleted: true };
+        }, true);
     }
     create_meeting = (p, a) => this.run('create_meeting', p, a, (_, args, c) => ({
         ...ok, meeting_id: newMeeting(args.topic, mergeSetup(args), c),
@@ -454,13 +476,27 @@ export class Core {
         });
         if (JSON.stringify(m.setup.shared_materials) !== JSON.stringify(setup.shared_materials)) {
             const agenda = m.packets.find(p => p.packet.header.kind === 'agenda' && p.version === 'current');
+            // PR-D: a quarantined agenda cannot be superseded; refuse instead of failing on its absence.
+            if (!agenda)
+                stateError(m);
             append(m, c.now, 'agenda', { round: null, seat_id: null, supersedes: agenda.packet.header.packet_id }, { topic: m.topic, shared_materials: setup.shared_materials });
         }
         m.setup = setup;
         m.setupVersion++;
         return { ...ok, meeting_state: m.state };
     });
-    open_round = (p, a) => this.run('open_round', p, a, (m, args, c) => {
+    open_round = (p, a) => this.run('open_round', p, a, (m, args, c) => this.openRound(m, args, c, false));
+    /**
+     * The facade's mention route (a human acting in the app). Not reachable through dispatch/MCP,
+     * so a human origin is never inferred from a principal name or the note text.
+     */
+    openHumanMention(p, a) {
+        return this.run('open_round', p, a, (m, args, c) => {
+            requireArgument('mention' in args);
+            return this.openRound(m, args, c, true);
+        });
+    }
+    openRound(m, args, c, humanMention) {
         chairOnly(m, c);
         checkOverride(args.deadline, c.now);
         const recognized = (id) => this.isHuman?.(id) ?? this.knownHumans.has(id);
@@ -473,15 +509,30 @@ export class Core {
             if (used(m, seat) >= seat.quota)
                 fail('invalid_state', { meeting_state: m.state, seat_id, quota_exceeded: true });
             // Admit the note and its round together so a rejected opening leaves no stray note.
-            postNote(m, c, { text });
-            return { ...ok, round_state: startRound(m, `R${m.rounds.length}`, args.deadline, c.now, c.position, seat_id) };
+            const { packet_id } = postNote(m, c, { text }, humanMention
+                ? { origin: { kind: 'human', principal: c.principal }, addressee: seat_id } : chairNote(c));
+            const round_state = startRound(m, `R${m.rounds.length}`, args.deadline, c.now, c.position, seat_id);
+            currentRound(m).requestPacketId = packet_id;
+            // A mention's caller needs the note it just committed (the facade returns it so the app
+            // can anchor on this exact note); a plain round opening has no note to name.
+            return { ...ok, round_state, packet_id };
         }
         if (args.round === 'R0' ? m.state !== 'CREATED' || !hasHuman()
             : m.state !== 'GATE' || currentRound(m)?.state.round !== 'R0')
             stateError(m);
         return { ...ok, round_state: startRound(m, args.round, args.deadline, c.now, c.position) };
-    });
+    }
     submit_answer = (p, a) => this.run('submit_answer', p, a, (m, args, c) => submit(m, c, args, false));
+    // The facade's input receipt and answer share one store revision.
+    submitAnswerWithInput(p, a, receipt) {
+        const input = structuredClone(receipt);
+        return this.run('submit_answer', p, a, (m, args, c) => {
+            const authorized = m.packets.filter(packet => inputPacketAllowed(m, packet, args.seat_id) && packetIntact(packet));
+            const submitted = submit(m, c, args, false);
+            acknowledgeInput(m, args.seat_id, input, c.now, c.position, authorized);
+            return submitted;
+        });
+    }
     transcribe_web_seat = (p, a) => this.run('transcribe_web_seat', p, a, (m, args, c) => ({ ...submit(m, c, args, true), attest_required: true }));
     submit_flash = (p, a) => this.run('submit_flash', p, a, (m, args, c) => {
         const chair = args.seat_id === 'chair';
@@ -543,6 +594,24 @@ export class Core {
         return { ...ok, verified_result: args.result };
     });
     get_state = (p, a) => this.run('get_state', p, a, (m, _, c) => getState(m, c.principal, c.human), true);
+    snapshotState(p, a) {
+        return this.run('get_state', p, a, (m, _, c) => getState(m, c.principal, c.human), 'snapshot');
+    }
+    getRunnerState(p, a) {
+        return this.run('get_state', p, a, (m, _, c) => {
+            chairOnly(m, c);
+            return { ...getState(m, c.principal, c.human), ...runnerEvidence(m) };
+        }, true);
+    }
+    getSeatContext(p, target, mode = 'snapshot') {
+        const { meeting_id, round, seat_id } = target;
+        return this.run('get_packets', p, { meeting_id, caller_seat_id: seat_id, view: 'input' }, (m, args, c) => {
+            chairOnly(m, c);
+            return buildSeatContext(m, c.principal, c.human, {
+                meeting_id: args.meeting_id, round, seat_id: args.caller_seat_id,
+            }, c.now, c.position);
+        }, mode === 'snapshot' ? 'snapshot' : false);
+    }
     get_packets = (p, a) => this.run('get_packets', p, a, (m, args, c) => getPackets(m, c.principal, c.human, args, c.now, c.position), record(a) && a.view === 'oversight');
     declare_absent = (p, a) => this.run('declare_absent', p, a, (m, args, c) => markSeat(m, c, args));
     waive_seat = (p, a) => this.run('waive_seat', p, a, (m, args, c) => markSeat(m, c, args));
@@ -598,7 +667,7 @@ export class Core {
             chairOnly(m, c);
         if (terminal(m))
             stateError(m);
-        return postNote(m, c, args.body);
+        return postNote(m, c, args.body, chairNote(c));
     });
     confirm_share = (p, a) => this.run('confirm_share', p, a, (m, args, c) => {
         humanOnly(c);

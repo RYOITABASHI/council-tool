@@ -115,6 +115,16 @@ export function inputPacketAllowed(m: Meeting, p: StoredPacket, seatId: string):
   return true;
 }
 
+export function seatPacketHistory(m: Meeting, seatId: string, through: Round) {
+  const lastRound = Number(through.slice(1));
+  return m.packets.filter(p => {
+    const { round } = p.packet.header;
+    return (round === null || Number(round.slice(1)) <= lastRound) &&
+      (!p.heldFor || Number(p.heldFor.slice(1)) <= lastRound) &&
+      inputPacketAllowed(m, p, seatId) && packetIntact(p);
+  }).map(p => ({ packet: envelopePacket(p), ...noteFields(m, p) }));
+}
+
 export type InputReceipt = Required<Pick<Operations['get_packets'], 'ack_packet_ids' | 'delivery_epoch'>>;
 
 export function acknowledgeInput(m: Meeting, seatId: string, a: Partial<InputReceipt>,

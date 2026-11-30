@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { bodySha } from '../packet/index.js';
 import { FileStore, requireClockEpoch, StorePresence, storePollIntervalMs, withStoreAccess } from '../store/index.js';
 import type { Checkpoint, Store } from '../store/index.js';
+import { buildSeatContext } from './context-bundle.js';
 import { compare, instant, systemClock } from './clock.js';
 import type { Clock, ClockSample, Instant } from './clock.js';
 import {
@@ -11,7 +12,7 @@ import {
 import { answer } from './model.js';
 import type { Delivery, Meeting, NoteAttribution, Operation, Operations, Principal, Setup } from './model.js';
 import { resolveMaterial, synthesis } from './synthesis.js';
-import type { CouncilError, RoundState, StoredSeatConfig } from './types.js';
+import type { CouncilError, Round, RoundState, StoredSeatConfig } from './types.js';
 import { fail, mergeSetup, record, requireArgument, validate } from './validation.js';
 import { acknowledgeInput, getPackets, getState, inputPacketAllowed, packetIntact, runnerEvidence } from './views.js';
 import type { InputReceipt } from './views.js';
@@ -642,6 +643,17 @@ export class Core {
       chairOnly(m, c);
       return { ...getState(m, c.principal, c.human), ...runnerEvidence(m) };
     }, true);
+  }
+
+  getSeatContext(p: Principal, target: { meeting_id: string; round: Round; seat_id: string },
+    mode: 'snapshot' | 'deliver' = 'snapshot') {
+    const { meeting_id, round, seat_id } = target;
+    return this.run('get_packets', p, { meeting_id, caller_seat_id: seat_id, view: 'input' }, (m, args, c) => {
+      chairOnly(m, c);
+      return buildSeatContext(m, c.principal, c.human, {
+        meeting_id: args.meeting_id, round, seat_id: args.caller_seat_id,
+      }, c.now, c.position);
+    }, mode === 'snapshot' ? 'snapshot' : false);
   }
 
   get_packets = (p: Principal, a: unknown) =>

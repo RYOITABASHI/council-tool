@@ -1,6 +1,7 @@
 import { accessSync, constants, statSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { CLI_PRESETS, DEFAULT_EXECUTION_BOUNDS, type CliSeatConfig } from '../drivers/index.js';
+import { resolveRemoteExecutor } from '../drivers/remote.js';
 
 const executionBoundVars = {
   timeoutMs: 'COUNCIL_EXECUTION_TIMEOUT_MS',
@@ -67,7 +68,9 @@ export function assertCliCommandsResolvable(
   configs: ReturnType<typeof resolveCliConfigs>,
 ): void {
   const kinds = env.COUNCIL_CLAUDE_COMMAND?.trim() ? ['codex', 'claude'] as const : ['codex'] as const;
+  const remote = resolveRemoteExecutor(env);
   for (const kind of kinds) {
+    if (remote?.kinds.has(kind)) continue;
     const { command, resolvable } = cliCommandResolvable(env, configs, kind);
     if (!resolvable) {
       throw new Error(`CLI command for kind "${kind}" is not resolvable on PATH: ${command}`);
@@ -80,8 +83,9 @@ export function cliSeatKindAvailability(
   env: NodeJS.ProcessEnv,
   configs: ReturnType<typeof resolveCliConfigs>,
 ): Record<'codex' | 'claude', boolean> {
+  const remote = resolveRemoteExecutor(env);
   return {
-    codex: cliCommandResolvable(env, configs, 'codex').resolvable,
-    claude: cliCommandResolvable(env, configs, 'claude').resolvable,
+    codex: remote?.kinds.has('codex') || cliCommandResolvable(env, configs, 'codex').resolvable,
+    claude: remote?.kinds.has('claude') || cliCommandResolvable(env, configs, 'claude').resolvable,
   };
 }

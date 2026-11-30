@@ -1,0 +1,72 @@
+import { bound, findSeat } from './meeting.js';
+import { fail } from './validation.js';
+import { getPackets, getState, runnerEvidence, seatPacketHistory } from './views.js';
+function nextStep(state) {
+    const round = state.round_states.at(-1);
+    if (state.meeting_state === 'OPEN' && round?.phase === 'open') {
+        const directed = state.directed?.round === round.round ? state.directed : null;
+        const rows = state.reception_table.filter(row => row.round === round.round);
+        const seats = state.seats.filter(seat => (!directed || directed.seat_id === seat.seat_id) &&
+            rows.some(row => row.seat_id === seat.seat_id && row.state === 'pending'))
+            .sort((a, b) => Number(b.optional) - Number(a.optional));
+        const waive = directed ? rows.filter(row => row.seat_id !== directed.seat_id &&
+            (row.state === 'pending' || row.state === 'transcribed_pending_attest')) : [];
+        return { step: 'round', round: round.round, seats, directed, waive };
+    }
+    if (state.meeting_state === 'GATE' && round?.phase === 'frozen') {
+        if (round.round === 'R0')
+            return { step: 'open_r1', seats: state.seats };
+        if (round.round === 'R1' && state.r1Gate === null)
+            return { step: 'gate', seats: [] };
+    }
+    // A gate commit moves to OPEN (R2) or SYNTHESIZING in the same write.
+    // A synthesis commit moves to AWAITING_APPROVAL in the same write, even after a mention.
+    if (state.meeting_state === 'SYNTHESIZING')
+        return { step: 'synthesis', seats: [] };
+    if (state.meeting_state === 'AWAITING_APPROVAL')
+        return { step: 'complete', seats: [] };
+    return null;
+}
+export function continuation(state) {
+    const step = nextStep(state);
+    if (!step)
+        fail('invalid_state', { meeting_state: state.meeting_state });
+    if (step.step === 'round' && step.directed?.text === null && step.seats.length > 0) {
+        fail('invalid_state', { meeting_state: state.meeting_state, round: step.round });
+    }
+    return step;
+}
+export function buildSeatContext(m, principal, human, target, now, position) {
+    const { meeting_id, round, seat_id } = target;
+    if (!bound(findSeat(m, seat_id), principal))
+        fail('unauthorized');
+    const state = { ...getState(m, principal, human), ...runnerEvidence(m) };
+    const step = nextStep(state);
+    const unfinished = [];
+    // Without a committed resolution, an interrupted worker is the same pending
+    // assignment as one that has yet to launch. Both start a fresh worker.
+    if (step?.step === 'round') {
+        for (const seat of step.seats)
+            unfinished.push({ kind: 'seat', round: step.round, seat_id: seat.seat_id });
+    }
+    else if (step && step.step !== 'complete') {
+        unfinished.push({ kind: step.step });
+    }
+    const history = seatPacketHistory(m, seat_id, round);
+    const eligible = step?.step === 'round' && step.round === round && step.directed?.text !== null &&
+        step.seats.some(seat => seat.seat_id === seat_id);
+    // Delivery is a separate projection of this same state. Preserve the existing
+    // cursor and record the receipt with the answer, as for other seat clients.
+    const delivery = eligible
+        ? getPackets(m, principal, human, { meeting_id, caller_seat_id: seat_id, view: 'input' }, now, position)
+        : null;
+    const input = delivery && 'delivery_epoch' in delivery && delivery.delivery_epoch !== undefined ? {
+        packets: delivery.new_packets,
+        receipt: {
+            delivery_epoch: delivery.delivery_epoch,
+            ack_packet_ids: delivery.new_packets.map(({ header }) => header.packet_id),
+        },
+        mentionText: step?.step === 'round' ? step.directed?.text ?? undefined : undefined,
+    } : null;
+    return { target, state, history, unfinished, input };
+}

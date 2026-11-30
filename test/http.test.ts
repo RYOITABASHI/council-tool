@@ -1,10 +1,10 @@
 import { guardStoreLinks, installXattrTestTransport } from './store-test-platform.js';
-import { access, mkdtemp, readFile, rename, rm } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Duplex } from 'node:stream';
+import { connectOverStreams } from './http-stream.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterAll, beforeAll, expect, test, vi } from 'vitest';
@@ -37,27 +37,6 @@ let server: Server;
 let client: Client;
 let mcp: ReturnType<typeof createConfiguredMcpServer>;
 const runCli = vi.fn<(config: { kind: string }, prompt: string) => Promise<string>>();
-
-// Socket-restricted sandboxes can still exercise Node's HTTP client and parser.
-function connectOverStreams(server: Server): Duplex {
-  function socketTo(peer: () => Duplex) {
-    return new Duplex({
-      read() {},
-      write(chunk, _encoding, done) {
-        peer().push(chunk);
-        done();
-      },
-      final(done) {
-        peer().push(null);
-        done();
-      },
-    });
-  }
-  const inbound: Duplex = socketTo(() => outbound);
-  const outbound: Duplex = socketTo(() => inbound);
-  server.emit('connection', inbound);
-  return outbound;
-}
 
 function getResponse<Body = unknown>(path: string, token?: string, method = 'GET', streamServer?: Server, input?: unknown) {
   const payload = input === undefined ? undefined : JSON.stringify(input);
@@ -751,3 +730,43 @@ test('reports CLI seat kind availability on health using the facade env', async 
     await rm(healthHome, { recursive: true, force: true });
   }
 });
+
+test('waives an unavailable remote seat and continues to chair approval', async () => {
+  const fetchWorker = vi.fn().mockRejectedValue(new TypeError('Connection refused'));
+  vi.stubGlobal('fetch', fetchWorker);
+  const chair = join(home, 'remote-outage-chair.cjs');
+  await writeFile(chair, `
+    const fs = require('node:fs');
+    const prompt = fs.readFileSync(0, 'utf8');
+    const output = prompt.startsWith('Chair gate') ? '{"result":"pass"}' :
+      prompt.startsWith('Chair synthesis') ? ${JSON.stringify(JSON.stringify(synthesis))} : 'Local seat answer.';
+    fs.writeSync(1, output);
+  `);
+  const configured = createConfiguredHttpServer({
+    ...httpEnv, COUNCIL_HOME: home,
+    COUNCIL_EXECUTOR_URL: 'http://127.0.0.1:8791', COUNCIL_EXECUTOR_TOKEN: 'test',
+    COUNCIL_EXECUTOR_KINDS: 'claude',
+    COUNCIL_CODEX_COMMAND: process.execPath, COUNCIL_CODEX_ARGS: chair,
+  });
+  try {
+    const created = await getResponse<{ meeting_id: string }>('/meetings', authorization, 'POST', configured, {
+      topic: 'Remote executor outage', seats: [{ seat_id: 'remote', kind: 'claude-code-cli' }, codexSeat],
+    });
+    expect(created.status).toBe(201);
+    const path = `/meetings/${created.body.meeting_id}`;
+    expect((await getResponse(`${path}/start`, authorization, 'POST', configured)).status).toBe(202);
+    await vi.waitFor(async () => {
+      const { body } = await getResponse(`${path}/runner`, authorization, 'GET', configured);
+      expect(body).toMatchObject({ phase: 'awaiting_approval', detail: null });
+    }, { timeout: 120_000, interval: 250 });
+    expect(fetchWorker).toHaveBeenCalledTimes(2);
+    const { body } = await getResponse(`${path}/state`, authorization, 'GET', configured);
+    expect(body).toMatchObject({ reception_table: expect.arrayContaining([
+      expect.objectContaining({ round: 'R0', seat_id: 'remote', state: 'waived', reason: expect.objectContaining({ code: 'execution_error' }) }),
+      expect.objectContaining({ round: 'R1', seat_id: 'remote', state: 'waived', reason: expect.objectContaining({ code: 'execution_error' }) }),
+    ]) });
+  } finally {
+    vi.unstubAllGlobals();
+    await new Promise<void>(resolve => configured.close(() => resolve()));
+  }
+}, 180_000);
