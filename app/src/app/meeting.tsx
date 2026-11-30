@@ -908,7 +908,7 @@ function MeetingView({ fixture, meetingId, updatedAt }: { fixture: boolean; meet
                     accessibilityState={{ selected, disabled: writeBusy }} disabled={writeBusy}
                     onPress={() => chooseFromMenu(id)}
                     style={({ pressed }) => [styles.candidate, pressed && { backgroundColor: colors.pressed }]}>
-                    <SeatAvatar seat={id} size={26} shape="rounded" />
+                    <SeatAvatar seat={id} size={26} />
                     <Text style={[ui.label, styles.candidateLabel]}>@{id}</Text>
                     {selected && <Text style={[ui.label, { color: colors.accentText }]} aria-hidden>✓</Text>}
                   </Pressable>

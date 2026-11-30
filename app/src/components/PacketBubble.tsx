@@ -92,7 +92,7 @@ export function PacketBubble({
     : Math.max(160, Math.round(frame * 0.85) - avatarSideMargin);
 
   if (variant === 'slack') {
-    // Slack mobile message: rounded-square avatar, bold name with the time on the same line, flat body
+    // Slack mobile message: avatar, bold name with the time on the same line, flat body
     // whose left edge sits 12dp right of the avatar.
     const speaker = own ? ownSpeaker : seat;
     const details = hasDetails && <Text style={[styles.slackDetails, { color: colors.mention }]}>詳細</Text>;
@@ -101,8 +101,7 @@ export function PacketBubble({
       <Pressable accessibilityRole="button" accessibilityHint="発言の詳細を開く" onPress={onPress}
         style={({ pressed }) => [styles.slackRow, pressed && { backgroundColor: colors.pressed },
           isSuperseded && styles.superseded]}>
-        {/* Slack mobile draws replies with the same 38dp rounded-square avatar as top-level posts. */}
-        <SeatAvatar seat={speaker} size={38} shape="rounded" />
+        <SeatAvatar seat={speaker} size={38} />
         <View style={styles.column}>
           <Text style={styles.slackMeta}>
             <Text style={[styles.slackName, { color: own ? colors.ink : seatColor(speaker, colors.chatBg) }]}>{speaker}</Text>
@@ -136,7 +135,7 @@ export function PacketBubble({
       {groupStart && <View style={[own ? styles.ownTail : styles.tail, { borderTopColor: fill }]} />}
       <View style={[styles.bubble, { backgroundColor: fill, maxWidth: bubbleMax },
         groupStart && (own ? styles.ownCorner : styles.otherCorner)]}>
-        <MentionText text={leadText} seatIds={seatIds} style={[ui.body, styles.bubbleText, { color: ink }]}
+        <MentionText text={leadText} seatIds={seatIds} noHighlight={own} style={[ui.body, styles.bubbleText, { color: ink }]}
           numberOfLines={leadLines} onTextLayout={onLeadLayout} />
         {hasDetails && (
           <Text style={[styles.details, { color: own ? colors.ownInk : colors.accentText }, own && styles.ownDetails]}>
