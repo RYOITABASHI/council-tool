@@ -80,6 +80,46 @@ test('executor authenticates, validates, and returns unparsed CLI output', async
   expect(await (await post({ ...request, output_limit_bytes: 1 })).json()).toMatchObject({ disposition: 'output_overflow' });
 });
 
+test('executor health uses local command resolution even when remote kinds are declared', async () => {
+  stubExecutor(createExecutorServer({
+    COUNCIL_EXECUTOR_TOKEN: token, COUNCIL_EXECUTOR_URL: url,
+    PATH: '', COUNCIL_CODEX_COMMAND: 'missing-executor-codex',
+  }));
+  const health = await fetch(url + '/health');
+  expect(health.status).toBe(200);
+  expect(await health.json()).toEqual({
+    ok: true,
+    kinds: { codex: false, claude: false },
+    last_outcomes: { codex: null, claude: null },
+  });
+});
+
+test('executor health records CLI outcomes and restores availability after a successful execution', async () => {
+  stubExecutor(createExecutorServer({
+    COUNCIL_EXECUTOR_TOKEN: token, COUNCIL_CODEX_COMMAND: process.execPath,
+    COUNCIL_CODEX_ARGS: "-e process.exit(require('node:fs').readFileSync(0,'utf8')==='fail'?1:0)",
+  }));
+  const health = async () => (await fetch(url + '/health')).json();
+  const execute = async (prompt: string) => (await fetch(url + '/execute', {
+    method: 'POST', headers: { authorization: `Bearer ${token}` },
+    body: JSON.stringify({ ...request, prompt }),
+  })).json();
+  expect((await health()).kinds.codex).toBe(true);
+  for (const [prompt, disposition, available] of [
+    ['fail', 'execution_error', false],
+    ['success', 'completed', true],
+  ] as const) {
+    expect(await execute(prompt)).toMatchObject({ disposition });
+    const outcome = await health();
+    expect(outcome).toEqual({
+      ok: true,
+      kinds: { codex: available, claude: false },
+      last_outcomes: { codex: { disposition, at: expect.any(String) }, claude: null },
+    });
+    expect(new Date(outcome.last_outcomes.codex.at).toISOString()).toBe(outcome.last_outcomes.codex.at);
+  }
+});
+
 test('executor enforces timeout and returns only the stderr tail on CLI failure', async () => {
   stubExecutor(createExecutorServer({
     COUNCIL_EXECUTOR_TOKEN: token,
@@ -91,6 +131,9 @@ test('executor enforces timeout and returns only the stderr tail on CLI failure'
     method: 'POST', headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body),
   })).json();
   expect(await post({ ...request, timeout_ms: 100 })).toMatchObject({ disposition: 'execution_timeout' });
+  expect(await (await fetch(url + '/health')).json()).toMatchObject({
+    kinds: { codex: true }, last_outcomes: { codex: { disposition: 'execution_timeout' } },
+  });
   expect(await post({ ...request, kind: 'claude' })).toEqual({
     disposition: 'execution_error', stdout: '', stderr_tail: 'x'.repeat(4092) + 'TAIL',
   });
