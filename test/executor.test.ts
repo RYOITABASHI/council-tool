@@ -94,6 +94,21 @@ test('executor health uses local command resolution even when remote kinds are d
   });
 });
 
+test('executor health adds the internal marker only for the correct bearer token', async () => {
+  stubExecutor(createExecutorServer({ COUNCIL_EXECUTOR_TOKEN: token, PATH: '' }));
+  const health = async (authorization?: string) => (await fetch(url + '/health', {
+    headers: authorization ? { authorization } : undefined,
+  })).json();
+  const publicHealth = {
+    ok: true,
+    kinds: { codex: false, claude: false },
+    last_outcomes: { codex: null, claude: null },
+  };
+  expect(await health()).toEqual(publicHealth);
+  expect(await health('Bearer wrong')).toEqual(publicHealth);
+  expect(await health(`Bearer ${token}`)).toEqual({ ...publicHealth, internal: true });
+});
+
 test('executor health records CLI outcomes and restores availability after a successful execution', async () => {
   stubExecutor(createExecutorServer({
     COUNCIL_EXECUTOR_TOKEN: token, COUNCIL_CODEX_COMMAND: process.execPath,

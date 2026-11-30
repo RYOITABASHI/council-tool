@@ -169,7 +169,9 @@ export function runCliProcess(config: CliSeatConfig, prompt: string): Promise<
 
     let child: ChildProcessWithoutNullStreams;
     try {
-      child = spawn(command, args, { cwd: config.cwd, stdio: 'pipe', detached: true });
+      const env = { ...process.env };
+      delete env.COUNCIL_EXECUTOR_TOKEN;
+      child = spawn(command, args, { cwd: config.cwd, env, stdio: 'pipe', detached: true });
     } catch (cause) {
       startError(cause);
       return;

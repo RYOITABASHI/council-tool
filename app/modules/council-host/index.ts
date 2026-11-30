@@ -10,11 +10,19 @@ export interface HostStatus {
   restartCount: number;
 }
 
+export interface InternalExecutorStatus {
+  enabled: boolean;
+  running: boolean;
+  restartCount: number;
+}
+
 interface CouncilHostModule {
   getStatus(): Promise<HostStatus>;
   start(): Promise<void>;
   stop(): Promise<void>;
   getToken(): Promise<string>;
+  getInternalExecutorStatus?(): Promise<InternalExecutorStatus>;
+  setInternalExecutorEnabled?(enabled: boolean): Promise<void>;
   getExecutorStatus?(): Promise<boolean>;
   claimExecutor?(): Promise<void>;
   clearExecutorToken?(): Promise<void>;

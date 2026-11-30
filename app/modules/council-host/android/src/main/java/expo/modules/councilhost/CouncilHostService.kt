@@ -16,10 +16,14 @@ import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.URL
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import org.json.JSONException
+import org.json.JSONObject
 
 class CouncilHostService : Service() {
   private var worker: Thread? = null
+  private var executorWorker: Thread? = null
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -47,15 +51,21 @@ class CouncilHostService : Service() {
 
     if (worker == null) {
       publish(CouncilHost.Status(state = "starting"))
-      worker = Thread(::supervise, "CouncilHostSupervisor").also { it.start() }
+      val internalExecutorEnabled = CouncilHost.isInternalExecutorEnabled(this)
+      worker = Thread({ supervise(internalExecutorEnabled) }, "CouncilHostSupervisor").also { it.start() }
     }
     return START_STICKY
   }
 
   override fun onDestroy() {
-    worker?.interrupt()
-    worker = null
-    publish(CouncilHost.Status())
+    synchronized(this) {
+      worker?.interrupt()
+      executorWorker?.interrupt()
+      worker = null
+      executorWorker = null
+      CouncilHost.status = CouncilHost.Status()
+      CouncilHost.internalExecutorStatus = CouncilHost.ExecutorStatus()
+    }
     super.onDestroy()
   }
 
@@ -64,7 +74,7 @@ class CouncilHostService : Service() {
     if (!Thread.currentThread().isInterrupted) CouncilHost.status = status
   }
 
-  private fun supervise() {
+  private fun supervise(internalExecutorEnabled: Boolean) {
     var status = CouncilHost.Status(state = "starting")
     try {
       importCouncilStore()
@@ -73,9 +83,16 @@ class CouncilHostService : Service() {
         var ready: File? = null
         try {
           val root = deployFacade()
+          val linkerDir = File(root, "linker")
+          val internalToken = if (internalExecutorEnabled) CouncilHost.internalExecutorToken(this) else null
+          if (internalToken != null && executorWorker == null) {
+            prepareLinker(linkerDir)
+            startExecutorSupervisor(root, linkerDir, internalToken)
+          }
           val readyFile = File.createTempFile("council-ready-", ".pid", cacheDir)
           ready = readyFile
-          val process = launch(root, readyFile)
+          if (internalToken == null) prepareLinker(linkerDir)
+          val process = launchFacade(root, linkerDir, readyFile, internalToken)
           child = process
           drainOutput(process)
           var failures = 0
@@ -171,9 +188,63 @@ class CouncilHostService : Service() {
     }
   }
 
-  private fun launch(root: File, ready: File): Process {
+  private fun startExecutorSupervisor(root: File, linkerDir: File, token: String) {
+    val firstLaunch = CountDownLatch(1)
+    synchronized(this) {
+      if (Thread.currentThread().isInterrupted) throw InterruptedException()
+      executorWorker = Thread({
+        superviseExecutor(root, linkerDir, token, firstLaunch)
+      }, "CouncilExecutorSupervisor").also { it.start() }
+    }
+    firstLaunch.await()
+  }
+
+  private fun superviseExecutor(root: File, linkerDir: File, token: String, firstLaunch: CountDownLatch) {
+    var status = CouncilHost.ExecutorStatus()
+    try {
+      while (!Thread.currentThread().isInterrupted) {
+        var child: Process? = null
+        try {
+          val process = launchExecutor(root, linkerDir, token)
+          child = process
+          firstLaunch.countDown()
+          drainOutput(process)
+          var failures = 0
+          while (process.isAlive && !Thread.currentThread().isInterrupted) {
+            val healthy = heartbeat(CouncilHost.EXECUTOR_PORT, token)
+            failures = if (healthy) 0 else failures + 1
+            status = status.copy(running = healthy)
+            publishExecutor(status)
+            if (failures >= 5) {
+              Log.w(TAG, "Executor heartbeat timed out")
+              break
+            }
+            if (process.waitFor(if (healthy) 5L else 3L, TimeUnit.SECONDS)) break
+          }
+          if (!process.isAlive) Log.w(TAG, "Executor exited with code ${process.exitValue()}")
+        } catch (error: InterruptedException) {
+          throw error
+        } catch (error: Exception) {
+          Log.w(TAG, "Unable to run the Council executor", error)
+        } finally {
+          child?.destroyForcibly()
+        }
+        status = CouncilHost.ExecutorStatus(restartCount = status.restartCount + 1)
+        publishExecutor(status)
+        Thread.sleep(5000)
+      }
+    } catch (_: InterruptedException) {
+      Thread.currentThread().interrupt()
+    }
+  }
+
+  private fun publishExecutor(status: CouncilHost.ExecutorStatus) = synchronized(this) {
+    if (!Thread.currentThread().isInterrupted) CouncilHost.internalExecutorStatus = status
+  }
+
+  private fun prepareLinker(linkerDir: File) {
     val nativeDir = File(applicationInfo.nativeLibraryDir)
-    val linkerDir = File(root, "linker").apply { mkdirs() }
+    linkerDir.mkdirs()
     for (soname in SONAMES) {
       val library = File(nativeDir, "libcouncil_${soname.removePrefix("lib")}.so")
       check(library.isFile) { "Missing bundled Node library: $soname" }
@@ -181,11 +252,25 @@ class CouncilHostService : Service() {
       link.delete()
       Os.symlink(library.absolutePath, link.absolutePath)
     }
+  }
+
+  private fun launchExecutor(root: File, linkerDir: File, token: String): Process {
+    val home = File(filesDir, "council-executor-home").apply { mkdirs() }
+    val envHome = File(noBackupFilesDir, "council-home-env")
+    check(envHome.mkdirs() || envHome.isDirectory) { "Unable to create the executor HOME" }
+    val builder = nodeBuilder(root, linkerDir, "start-executor.mjs", home, envHome)
+    builder.environment().apply {
+      put("COUNCIL_HOME", home.absolutePath)
+      put("COUNCIL_EXECUTOR_TOKEN", token)
+      put("COUNCIL_EXECUTOR_PORT", CouncilHost.EXECUTOR_PORT.toString())
+      put("COUNCIL_EXECUTOR_PAIRING_ARM", "0")
+    }
+    return builder.start()
+  }
+
+  private fun launchFacade(root: File, linkerDir: File, ready: File, internalToken: String?): Process {
     val home = File(filesDir, "council-home").apply { mkdirs() }
-    val builder = ProcessBuilder(
-      File(nativeDir, "libcouncil_node.so").absolutePath,
-      File(root, "start.mjs").absolutePath
-    ).directory(home)
+    val builder = nodeBuilder(root, linkerDir, "start.mjs", home, home)
     builder.environment().apply {
       put("COUNCIL_HOME", home.absolutePath)
       put("COUNCIL_PRINCIPAL", "human")
@@ -193,19 +278,29 @@ class CouncilHostService : Service() {
       put("COUNCIL_HTTP_HOST", CouncilHost.HOST)
       put("COUNCIL_HTTP_PORT", CouncilHost.PORT.toString())
       put("COUNCIL_HTTP_TOKEN", CouncilHost.token(this@CouncilHostService))
-      CouncilHost.executorToken(this@CouncilHostService)?.let { token ->
+      (internalToken ?: CouncilHost.executorToken(this@CouncilHostService))?.let { token ->
         put("COUNCIL_EXECUTOR_URL", CouncilHost.EXECUTOR_URL)
         put("COUNCIL_EXECUTOR_TOKEN", token)
         put("COUNCIL_EXECUTOR_KINDS", "codex,claude")
       }
-      put("COUNCIL_SUPERVISOR_PID", AndroidProcess.myPid().toString())
       put("COUNCIL_READY_FILE", ready.absolutePath)
+    }
+    return builder.start()
+  }
+
+  private fun nodeBuilder(root: File, linkerDir: File, entry: String, cwd: File, envHome: File): ProcessBuilder {
+    val builder = ProcessBuilder(
+      File(applicationInfo.nativeLibraryDir, "libcouncil_node.so").absolutePath,
+      File(root, entry).absolutePath
+    ).directory(cwd).redirectErrorStream(true)
+    builder.environment().apply {
+      put("COUNCIL_SUPERVISOR_PID", AndroidProcess.myPid().toString())
       put("LD_LIBRARY_PATH", linkerDir.absolutePath)
-      put("HOME", home.absolutePath)
+      put("HOME", envHome.absolutePath)
       put("TMPDIR", cacheDir.absolutePath)
       put("PATH", "/system/bin")
     }
-    return builder.redirectErrorStream(true).start()
+    return builder
   }
 
   private fun drainOutput(process: Process) {
@@ -222,14 +317,19 @@ class CouncilHostService : Service() {
     }, "CouncilNodeOutput").start()
   }
 
-  private fun heartbeat(): Boolean {
-    val connection = URL("http://${CouncilHost.HOST}:${CouncilHost.PORT}/health")
+  private fun heartbeat(port: Int = CouncilHost.PORT, token: String? = null): Boolean {
+    val connection = URL("http://${CouncilHost.HOST}:$port/health")
       .openConnection(Proxy.NO_PROXY) as HttpURLConnection
     return try {
       connection.connectTimeout = 1500
       connection.readTimeout = 1500
       connection.instanceFollowRedirects = false
-      connection.responseCode == 200
+      if (token != null) connection.setRequestProperty("Authorization", "Bearer $token")
+      connection.responseCode == 200 && (token == null || connection.inputStream.bufferedReader().use {
+        JSONObject(it.readText()).opt("internal") == true
+      })
+    } catch (_: JSONException) {
+      false
     } catch (_: IOException) {
       false
     } finally {

@@ -54,13 +54,18 @@ export function createExecutorServer(env: NodeJS.ProcessEnv = process.env) {
   }, token);
 
   const server = createServer(async (request, response) => {
+    const authorization = Buffer.from(request.headers.authorization ?? '');
+    const authenticated = authorization.length === expectedAuthorization.length &&
+      timingSafeEqual(authorization, expectedAuthorization);
     if (request.method === 'GET' && request.url === '/health') {
+      response.setHeader('cache-control', 'no-store');
       const available = (kind: keyof typeof configs) => lastOutcomes[kind]?.disposition !== 'execution_error' &&
         cliCommandResolvable(env, configs, kind).resolvable;
       return sendJson(response, 200, {
         ok: true,
         kinds: { codex: available('codex'), claude: available('claude') },
         last_outcomes: lastOutcomes,
+        ...(authenticated && { internal: true }),
       });
     }
     if (request.method === 'POST' && request.url === '/pairing/claim' &&
@@ -74,9 +79,7 @@ export function createExecutorServer(env: NodeJS.ProcessEnv = process.env) {
       return sendJson(response, 200, { baseUrl, token });
     }
     if (request.method !== 'POST' || request.url !== '/execute') return sendJson(response, 404, executionError);
-    const authorization = Buffer.from(request.headers.authorization ?? '');
-    if (authorization.length !== expectedAuthorization.length ||
-        !timingSafeEqual(authorization, expectedAuthorization)) {
+    if (!authenticated) {
       return sendJson(response, 401, executionError);
     }
 

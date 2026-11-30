@@ -131,7 +131,9 @@ export function runCliProcess(config, prompt) {
         }
         let child;
         try {
-            child = spawn(command, args, { cwd: config.cwd, stdio: 'pipe', detached: true });
+            const env = { ...process.env };
+            delete env.COUNCIL_EXECUTOR_TOKEN;
+            child = spawn(command, args, { cwd: config.cwd, env, stdio: 'pipe', detached: true });
         }
         catch (cause) {
             startError(cause);
