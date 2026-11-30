@@ -109,7 +109,12 @@ export function createExecutorHealthCache(env) {
             refreshing = true;
             void refresh(remote.url);
         }
-        return unavailable;
+        // Stale-while-revalidate: return the last report while its replacement is
+        // fetched, so sparse polls do not flap to false on a healthy executor.
+        // Before the first completed refresh `cached` is still the unavailable
+        // value, and a failed refresh replaces it with unavailable, so an
+        // unconfirmed or unreachable executor still reads false.
+        return cached;
     };
 }
 /** Report, without failing, whether each CLI seat kind can run on this host. */
