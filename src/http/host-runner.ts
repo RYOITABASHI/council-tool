@@ -1,10 +1,13 @@
+import { continuation } from '../core/context-bundle.js';
 import type { Core } from '../core/index.js';
 import { ERROR_CODES } from '../core/types.js';
 import type { MeetingState, Round } from '../core/types.js';
 import { record } from '../core/validation.js';
-import { CliExecutionError, getSeatInput, runCli, runCliSeat } from '../drivers/index.js';
+import { CliExecutionError, formatSeatPrompt, runCli, runCliSeat } from '../drivers/index.js';
 import type { CliSeatConfig, ToolCaller } from '../drivers/index.js';
 import { gateArgs, gateInstructions, synthesisArgs, synthesisInstructions } from './chair-output.js';
+
+export { continuation };
 
 export const cliSeatKinds = { 'codex-cli': 'codex', 'claude-code-cli': 'claude' } as const;
 export const isCliSeatKind = (value: unknown): value is keyof typeof cliSeatKinds =>
@@ -13,7 +16,6 @@ export const isCliSeatKind = (value: unknown): value is keyof typeof cliSeatKind
 type Phase = 'idle' | 'running' | 'awaiting_approval' | 'interrupted' | 'error' | 'done';
 type RunnerState = { phase: Phase; detail: string | null; updated_at: string };
 type Snapshot = Awaited<ReturnType<Core['get_state']>>;
-type RunnerSnapshot = Awaited<ReturnType<Core['getRunnerState']>>;
 type MeetingSeat = Snapshot['seats'][number];
 type CliSeat = { seat_id: string; kind: CliSeatConfig['kind'] };
 type Mention = { seat_id: string; text: string };
@@ -33,32 +35,6 @@ const terminal = (state: MeetingState) => state === 'APPROVED' || state === 'REJ
 
 const inPipeline = (state: MeetingState) =>
   state === 'OPEN' || state === 'GATE' || state === 'SYNTHESIZING';
-
-export function continuation(state: RunnerSnapshot) {
-  const round = state.round_states.at(-1);
-  if (state.meeting_state === 'OPEN' && round?.phase === 'open') {
-    const directed = state.directed?.round === round.round ? state.directed : null;
-    const rows = state.reception_table.filter(row => row.round === round.round);
-    const seats = state.seats.filter(seat => (!directed || directed.seat_id === seat.seat_id) &&
-      rows.some(row => row.seat_id === seat.seat_id && row.state === 'pending'))
-      .sort((a, b) => Number(b.optional) - Number(a.optional));
-    if (directed?.text === null && seats.length > 0) {
-      throw { code: 'invalid_state', detail: { meeting_state: state.meeting_state, round: round.round } };
-    }
-    const waive = directed ? rows.filter(row => row.seat_id !== directed.seat_id &&
-      (row.state === 'pending' || row.state === 'transcribed_pending_attest')) : [];
-    return { step: 'round', round: round.round, seats, directed, waive } as const;
-  }
-  if (state.meeting_state === 'GATE' && round?.phase === 'frozen') {
-    if (round.round === 'R0') return { step: 'open_r1', seats: state.seats } as const;
-    if (round.round === 'R1' && state.r1Gate === null) return { step: 'gate', seats: [] } as const;
-  }
-  // A gate commit moves to OPEN (R2) or SYNTHESIZING in the same write.
-  // A synthesis commit moves to AWAITING_APPROVAL in the same write, even after a mention.
-  if (state.meeting_state === 'SYNTHESIZING') return { step: 'synthesis', seats: [] } as const;
-  if (state.meeting_state === 'AWAITING_APPROVAL') return { step: 'complete', seats: [] } as const;
-  return stateConflict(state.meeting_state);
-}
 
 export class HostRunner {
   private readonly active = new Set<string>();
@@ -230,14 +206,14 @@ export class HostRunner {
               reason_note: `Human directed this round to ${plan.directed!.seat_id}.`,
             });
           }
-          await this.runRound(meeting_id, plan.round, seats, plan.directed?.text ?? undefined);
+          await this.runRound(meeting_id, plan.round, seats);
           break;
         }
       }
     }
   }
 
-  private async runRound(meeting_id: string, round: Round, seats: CliSeat[], mentionText?: string) {
+  private async runRound(meeting_id: string, round: Round, seats: CliSeat[]) {
     const core = this.getCore();
     const state = () => core.get_state(this.principal, { meeting_id });
     const frozen = (snapshot: Snapshot) =>
@@ -250,8 +226,8 @@ export class HostRunner {
       if (frozen(snapshot)) break;
       if (!pending(snapshot, seat_id)) continue;
       const assignment = { meeting_id, round, seat_id };
-      const input = await getSeatInput(assignment, (_operation, args) =>
-        core.dispatch('council.get_packets', args, this.principal));
+      const { input } = await core.getSeatContext(this.principal, assignment, 'deliver');
+      if (!input) continue;
       const ready = await state();
       if (frozen(ready)) break;
       if (!pending(ready, seat_id)) continue;
@@ -259,8 +235,9 @@ export class HostRunner {
         if (operation === 'council.submit_answer') return core.submitAnswerWithInput(this.principal, args, input.receipt);
         throw new RunnerError('internal_error: driver requested an unsupported council operation');
       };
-      const prompt = mentionText === undefined ? input.prompt :
-        `Direct request from the human to @${seat_id}. Answer this request:\n${mentionText}\n\n${input.prompt}`;
+      const seatPrompt = formatSeatPrompt(assignment, input.packets);
+      const prompt = input.mentionText === undefined ? seatPrompt :
+        `Direct request from the human to @${seat_id}. Answer this request:\n${input.mentionText}\n\n${seatPrompt}`;
       try {
         await runCliSeat({ ...assignment, prompt }, this.cliConfig(kind), submit, this.execute);
       } catch (error) {

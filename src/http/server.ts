@@ -6,6 +6,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { blank, record, requireArgument, validate } from '../core/validation.js';
 import type { runCli } from '../drivers/index.js';
+import { createSeatExecutor } from '../drivers/remote.js';
 import { assertCliCommandsResolvable, cliSeatKindAvailability, resolveCliConfigs } from './cli-config.js';
 import { HostRunner, isCliSeatKind } from './host-runner.js';
 import { createMeetingViews } from './meeting-views.js';
@@ -69,7 +70,7 @@ export function createConfiguredHttpServer(env: NodeJS.ProcessEnv = process.env,
   const expectedAuthorization = Buffer.from(`Bearer ${token}`);
   const views = createMeetingViews(env);
   const cliConfigs = resolveCliConfigs(env);
-  const runner = new HostRunner(views.getCore, views.principal, options.runCli, cliConfigs);
+  const runner = new HostRunner(views.getCore, views.principal, options.runCli ?? createSeatExecutor(env), cliConfigs);
   const pairing = createPairing(env, token);
 
   const server = createServer(async (request, response) => {

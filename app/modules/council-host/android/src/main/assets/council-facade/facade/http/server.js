@@ -4,9 +4,11 @@ import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { blank, record, requireArgument, validate } from '../core/validation.js';
-import { assertCliCommandsResolvable, resolveCliConfigs } from './cli-config.js';
+import { createSeatExecutor } from '../drivers/remote.js';
+import { assertCliCommandsResolvable, cliSeatKindAvailability, resolveCliConfigs } from './cli-config.js';
 import { HostRunner, isCliSeatKind } from './host-runner.js';
 import { createMeetingViews } from './meeting-views.js';
+import { createPairing, isClaimRequestAllowed, pairingBaseUrl } from './pairing.js';
 function sendJson(response, status, body) {
     response.writeHead(status, {
         'Content-Type': 'application/json; charset=utf-8',
@@ -65,11 +67,23 @@ export function createConfiguredHttpServer(env = process.env, options = {}) {
         throw new Error('COUNCIL_HTTP_TOKEN must be set');
     const expectedAuthorization = Buffer.from(`Bearer ${token}`);
     const views = createMeetingViews(env);
-    const runner = new HostRunner(views.getCore, views.principal, options.runCli, resolveCliConfigs(env));
+    const cliConfigs = resolveCliConfigs(env);
+    const runner = new HostRunner(views.getCore, views.principal, options.runCli ?? createSeatExecutor(env), cliConfigs);
+    const pairing = createPairing(env, token);
     const server = createServer(async (request, response) => {
         const path = request.url?.split('?', 1)[0] ?? '';
         if (request.method === 'GET' && path === '/health') {
-            return sendJson(response, 200, { ok: true });
+            // CLI seat kinds only (codex / claude); api and local kinds are not claimed here.
+            return sendJson(response, 200, { ok: true, cli_seat_kinds: cliSeatKindAvailability(env, cliConfigs) });
+        }
+        // Requests that fail the claim guards use the same auth and routing as an unknown path.
+        if (request.method === 'POST' && path === '/pairing/claim' && isClaimRequestAllowed(request)) {
+            if (!pairing.claim()) {
+                return sendJson(response, 404, { code: 'not_found' });
+            }
+            const address = server.address();
+            const bound = address !== null && typeof address === 'object' ? address : null;
+            return sendJson(response, 200, { baseUrl: pairingBaseUrl(bound, env), token });
         }
         const authorization = Buffer.from(request.headers.authorization ?? '');
         if (authorization.length !== expectedAuthorization.length || !timingSafeEqual(authorization, expectedAuthorization)) {
@@ -86,7 +100,7 @@ export function createConfiguredHttpServer(env = process.env, options = {}) {
                     return sendJson(response, 201, { meeting_id });
                 }
             }
-            const route = /^\/meetings\/([^/]+)\/(state|packets|runner|start|mention|approve)$/.exec(path);
+            const route = /^\/meetings\/([^/]+)(?:\/(state|packets|runner|start|resume|mention|approve))?$/.exec(path);
             if (!route)
                 return sendJson(response, 404, { code: 'not_found' });
             let meetingId;
@@ -99,6 +113,9 @@ export function createConfiguredHttpServer(env = process.env, options = {}) {
             if (meetingId.includes('/'))
                 return sendJson(response, 404, { code: 'not_found' });
             const action = route[2];
+            if (request.method === 'DELETE' && action === undefined) {
+                return sendJson(response, 200, await runner.deleteMeeting(meetingId));
+            }
             if (request.method === 'GET') {
                 if (action === 'state')
                     return sendJson(response, 200, await views.state(meetingId));
@@ -108,16 +125,17 @@ export function createConfiguredHttpServer(env = process.env, options = {}) {
                     return sendJson(response, 200, await runner.status(meetingId));
             }
             if (request.method === 'POST') {
-                if (action === 'start') {
+                if (action === 'start' || action === 'resume') {
                     requireArgument(Object.keys(await readJson(request, true)).length === 0);
-                    const { phase } = await runner.start(meetingId);
+                    const { phase } = await runner[action](meetingId);
                     return sendJson(response, 202, { runner: { phase } });
                 }
                 if (action === 'mention') {
                     const body = await readJson(request);
                     const args = validate('open_round', { meeting_id: meetingId, mention: body });
                     requireArgument('mention' in args);
-                    return sendJson(response, 202, { runner: await runner.mention(meetingId, args.mention) });
+                    const { runner: runnerState, packet_id } = await runner.mention(meetingId, args.mention);
+                    return sendJson(response, 202, { runner: runnerState, packet_id });
                 }
                 if (action === 'approve') {
                     const body = await readJson(request);
@@ -138,7 +156,9 @@ export function createConfiguredHttpServer(env = process.env, options = {}) {
         }
     });
     server.once('close', views.close);
-    return server;
+    return Object.assign(server, {
+        reconcile: () => runner.reconcile(views.list().map(({ meeting_id }) => meeting_id)),
+    });
 }
 async function main() {
     assertCliCommandsResolvable(process.env, resolveCliConfigs(process.env));
@@ -146,6 +166,7 @@ async function main() {
     const host = process.env.COUNCIL_HTTP_HOST || '127.0.0.1';
     const port = Number(process.env.COUNCIL_HTTP_PORT || 8790);
     try {
+        await server.reconcile();
         server.listen(port, host);
         await once(server, 'listening');
     }

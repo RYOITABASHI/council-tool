@@ -1,0 +1,95 @@
+import { timingSafeEqual } from 'node:crypto';
+import { createServer } from 'node:http';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { runCliProcess } from '../drivers/index.js';
+import { resolveCliConfigs, resolveExecutionBounds } from '../http/cli-config.js';
+const HOST = '127.0.0.1';
+const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
+const executionError = { disposition: 'execution_error', stdout: '', stderr_tail: '' };
+function sendJson(response, status, body) {
+    response.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+    response.end(JSON.stringify(body));
+}
+function isPositiveInteger(value) {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+async function readRequest(request) {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+        size += chunk.length;
+        if (size > MAX_REQUEST_BYTES)
+            return { tooLarge: true };
+        chunks.push(chunk);
+    }
+    const body = JSON.parse(Buffer.concat(chunks, size).toString('utf8'));
+    if (!body || typeof body !== 'object' || Object.keys(body).length !== 4 ||
+        !('kind' in body) || (body.kind !== 'codex' && body.kind !== 'claude') ||
+        !('prompt' in body) || typeof body.prompt !== 'string' ||
+        !('timeout_ms' in body) || !isPositiveInteger(body.timeout_ms) ||
+        !('output_limit_bytes' in body) || !isPositiveInteger(body.output_limit_bytes))
+        return undefined;
+    return { kind: body.kind, prompt: body.prompt, timeoutMs: body.timeout_ms, outputLimitBytes: body.output_limit_bytes };
+}
+export function createExecutorServer(env = process.env) {
+    const token = env.COUNCIL_EXECUTOR_TOKEN?.trim();
+    if (!token)
+        throw new Error('COUNCIL_EXECUTOR_TOKEN is required');
+    const expectedAuthorization = Buffer.from(`Bearer ${token}`);
+    const configs = resolveCliConfigs(env);
+    const bounds = resolveExecutionBounds(env);
+    return createServer(async (request, response) => {
+        if (request.method === 'GET' && request.url === '/health')
+            return sendJson(response, 200, { ok: true });
+        if (request.method !== 'POST' || request.url !== '/execute')
+            return sendJson(response, 404, executionError);
+        const authorization = Buffer.from(request.headers.authorization ?? '');
+        if (authorization.length !== expectedAuthorization.length ||
+            !timingSafeEqual(authorization, expectedAuthorization)) {
+            return sendJson(response, 401, executionError);
+        }
+        let body;
+        try {
+            body = await readRequest(request);
+        }
+        catch {
+            return sendJson(response, 400, executionError);
+        }
+        if (!body)
+            return sendJson(response, 400, executionError);
+        if ('tooLarge' in body) {
+            response.setHeader('connection', 'close');
+            return sendJson(response, 413, executionError);
+        }
+        try {
+            const result = await runCliProcess({
+                ...configs[body.kind],
+                timeoutMs: Math.min(body.timeoutMs, bounds.timeoutMs),
+                outputLimitBytes: Math.min(body.outputLimitBytes, bounds.outputLimitBytes),
+            }, body.prompt);
+            return sendJson(response, 200, {
+                disposition: 'error' in result ? result.error.disposition : 'completed',
+                stdout: 'stdout' in result ? result.stdout : '',
+                stderr_tail: result.stderrTail,
+            });
+        }
+        catch {
+            return sendJson(response, 200, executionError);
+        }
+    });
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+    try {
+        const server = createExecutorServer();
+        const port = Number(process.env.COUNCIL_EXECUTOR_PORT?.trim() || 8791);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) {
+            throw new Error('COUNCIL_EXECUTOR_PORT must be an integer from 1 to 65535');
+        }
+        server.listen(port, HOST);
+    }
+    catch (error) {
+        console.error(error instanceof Error ? error.message : error);
+        process.exitCode = 1;
+    }
+}

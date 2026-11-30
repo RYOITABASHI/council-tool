@@ -127,25 +127,37 @@ function readAnswer(stdout: string): AnswerBody {
   return { body: parsed.body, claims };
 }
 
-export function runCli(config: CliSeatConfig, prompt: string): Promise<string> {
+export const CLI_STDERR_TAIL_BYTES = 4096;
+
+export async function runCli(config: CliSeatConfig, prompt: string): Promise<string> {
+  const result = await runCliProcess(config, prompt);
+  if ('error' in result) throw result.error;
+  return result.stdout;
+}
+
+export function runCliProcess(config: CliSeatConfig, prompt: string): Promise<
+  { stdout: string; stderrTail: string } | { error: CliExecutionError; stderrTail: string }
+> {
   const preset = CLI_PRESETS[config.kind];
   const command = config.command ?? preset.command;
   const args = config.args ?? preset.args;
   const { timeoutMs = DEFAULT_EXECUTION_BOUNDS.timeoutMs, outputLimitBytes = DEFAULT_EXECUTION_BOUNDS.outputLimitBytes } = config;
   const deadline = performance.now() + timeoutMs;
-  return new Promise((resolve, reject) => {
+  return new Promise(resolve => {
     let settled = false;
     let timeoutTimer: NodeJS.Timeout | undefined;
     let killTimer: NodeJS.Timeout | undefined;
     let termination: CliExecutionError | undefined;
+
+    let stderr = Buffer.alloc(0);
 
     function settle(result: string | CliExecutionError) {
       if (settled) return;
       settled = true;
       clearTimeout(timeoutTimer);
       clearTimeout(killTimer);
-      if (typeof result === 'string') resolve(result);
-      else reject(result);
+      const stderrTail = stderr.toString('utf8');
+      resolve(typeof result === 'string' ? { stdout: result, stderrTail } : { error: result, stderrTail });
     }
 
     function startError(cause: unknown) {
@@ -202,7 +214,6 @@ export function runCli(config: CliSeatConfig, prompt: string): Promise<string> {
 
     const stdout: Buffer[] = [];
     let stdoutBytes = 0;
-    let stderr = Buffer.alloc(0);
     let inputError: Error | undefined;
     child.stdout.on('data', (chunk: Buffer) => {
       if (settled || termination) return;
@@ -214,8 +225,8 @@ export function runCli(config: CliSeatConfig, prompt: string): Promise<string> {
       }
     });
     child.stderr.on('data', (chunk: Buffer) => {
-      const tail = chunk.subarray(-4096);
-      const previousBytes = 4096 - tail.length;
+      const tail = chunk.subarray(-CLI_STDERR_TAIL_BYTES);
+      const previousBytes = CLI_STDERR_TAIL_BYTES - tail.length;
       stderr = Buffer.concat([stderr.subarray(Math.max(0, stderr.length - previousBytes)), tail]);
     });
     child.stdin.on('error', (error: Error) => { inputError = error; });

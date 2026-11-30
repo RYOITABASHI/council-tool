@@ -1,7 +1,9 @@
+import { continuation } from '../core/context-bundle.js';
 import { ERROR_CODES } from '../core/types.js';
 import { record } from '../core/validation.js';
-import { getSeatInput, runCli, runCliSeat } from '../drivers/index.js';
+import { CliExecutionError, formatSeatPrompt, runCli, runCliSeat } from '../drivers/index.js';
 import { gateArgs, gateInstructions, synthesisArgs, synthesisInstructions } from './chair-output.js';
+export { continuation };
 export const cliSeatKinds = { 'codex-cli': 'codex', 'claude-code-cli': 'claude' };
 export const isCliSeatKind = (value) => typeof value === 'string' && Object.hasOwn(cliSeatKinds, value);
 class RunnerError extends Error {
@@ -15,13 +17,16 @@ function stateConflict(meeting_state) {
     throw { code: 'invalid_state', detail: { meeting_state } };
 }
 const terminal = (state) => state === 'APPROVED' || state === 'REJECTED';
+const inPipeline = (state) => state === 'OPEN' || state === 'GATE' || state === 'SYNTHESIZING';
 export class HostRunner {
     getCore;
     principal;
     execute;
     cliConfigs;
     active = new Set();
+    deleting = new Set();
     states = new Map();
+    lastErrors = new Map();
     constructor(getCore, principal, execute = runCli, cliConfigs = {}) {
         this.getCore = getCore;
         this.principal = principal;
@@ -32,15 +37,55 @@ export class HostRunner {
         return this.cliConfigs[kind] ?? { kind };
     }
     async status(meeting_id) {
-        const { meeting_state } = await this.getCore().get_state(this.principal, { meeting_id });
-        const current = this.states.get(meeting_id);
-        if (this.active.has(meeting_id) && current?.phase === 'running')
-            return current;
+        const state = await this.getCore().get_state(this.principal, { meeting_id });
+        return this.classify(meeting_id, state);
+    }
+    async deleteMeeting(meeting_id) {
+        // Reserve the ID before waiting on the core so no runner can launch during deletion.
+        if (this.active.has(meeting_id))
+            throw { code: 'runner_active' };
+        if (this.deleting.has(meeting_id))
+            throw { code: 'not_found' };
+        this.deleting.add(meeting_id);
+        try {
+            const result = await this.getCore().deleteMeeting(this.principal, meeting_id);
+            this.states.delete(meeting_id);
+            this.lastErrors.delete(meeting_id);
+            return result;
+        }
+        finally {
+            this.deleting.delete(meeting_id);
+        }
+    }
+    async reconcile(meetingIds) {
+        for (const meeting_id of meetingIds) {
+            if (this.active.has(meeting_id))
+                continue;
+            try {
+                const state = await this.getCore().snapshotState(this.principal, { meeting_id });
+                if (!this.active.has(meeting_id))
+                    this.classify(meeting_id, state);
+            }
+            catch (error) {
+                if (!record(error) || error.code !== 'unauthorized')
+                    throw error;
+            }
+        }
+    }
+    classify(meeting_id, { meeting_state, round_states }) {
+        if (this.active.has(meeting_id))
+            return this.setPhase(meeting_id, 'running');
         if (terminal(meeting_state))
             return this.setPhase(meeting_id, 'done');
-        if (current?.phase === 'error')
-            return current;
-        return this.setPhase(meeting_id, meeting_state === 'AWAITING_APPROVAL' ? 'awaiting_approval' : 'idle');
+        if (meeting_state === 'AWAITING_APPROVAL')
+            return this.setPhase(meeting_id, 'awaiting_approval');
+        if (inPipeline(meeting_state)) {
+            const round = round_states.at(-1);
+            const detail = round ? `${meeting_state} (${round.round} ${round.phase})` : meeting_state;
+            const lastError = this.lastErrors.get(meeting_id);
+            return this.setPhase(meeting_id, 'interrupted', lastError ? `${detail} | Last error: ${lastError}` : detail);
+        }
+        return this.setPhase(meeting_id, 'idle');
     }
     start(meeting_id) {
         return this.launch(meeting_id, async () => {
@@ -48,14 +93,14 @@ export class HostRunner {
             const state = await core.get_state(this.principal, { meeting_id });
             if (state.meeting_state !== 'CREATED')
                 stateConflict(state.meeting_state);
-            // Optional seats submit first so the final required submission can freeze the barrier.
-            const seats = state.seats.sort((a, b) => Number(b.optional) - Number(a.optional)).map(cliSeat);
+            state.seats.forEach(cliSeat);
             await core.open_round(this.principal, { meeting_id, round: 'R0' });
-            return () => this.initialRun(meeting_id, seats);
+            return () => this.continueRun(meeting_id);
         });
     }
-    mention(meeting_id, mention) {
-        return this.launch(meeting_id, async () => {
+    async mention(meeting_id, mention) {
+        let notePacketId;
+        const runner = await this.launch(meeting_id, async () => {
             const core = this.getCore();
             const state = await core.get_state(this.principal, { meeting_id });
             if (state.meeting_state === 'OPEN' || terminal(state.meeting_state))
@@ -63,27 +108,41 @@ export class HostRunner {
             const addressed = state.seats.find(seat => seat.seat_id === mention.seat_id);
             if (!addressed)
                 throw { code: 'not_found' };
-            const seat = cliSeat(addressed);
-            const waived = state.seats.filter(other => other.seat_id !== seat.seat_id);
-            const { round_state: { round } } = await core.open_round(this.principal, { meeting_id, mention });
-            return async () => {
-                for (const { seat_id } of waived) {
-                    await core.waive_seat(this.principal, {
-                        meeting_id, round, seat_id, reason_code: 'chair_judgment',
-                        reason_note: `Human directed this round to ${seat.seat_id}.`,
-                    });
-                }
-                await this.runRound(meeting_id, round, [seat], mention.text);
-                await this.synthesize(meeting_id);
-            };
+            cliSeat(addressed);
+            // The facade mention route records the note as the human's, addressed to the seat.
+            // The committed note's packet_id rides back in the response so the app can anchor
+            // on exactly this note instead of re-identifying it in refreshed packets.
+            ({ packet_id: notePacketId } = await core.openHumanMention(this.principal, { meeting_id, mention }));
+            return () => this.continueRun(meeting_id);
+        });
+        return { runner, packet_id: notePacketId };
+    }
+    resume(meeting_id) {
+        return this.launch(meeting_id, async () => {
+            const core = this.getCore();
+            const { meeting_state } = await core.snapshotState(this.principal, { meeting_id });
+            if (!inPipeline(meeting_state))
+                stateConflict(meeting_state);
+            const state = await core.getRunnerState(this.principal, { meeting_id });
+            if (!inPipeline(state.meeting_state))
+                stateConflict(state.meeting_state);
+            const plan = continuation(state);
+            plan.seats.forEach(cliSeat);
+            // R1 is mandatory after an undirected R0, with fresh assignments for every seat.
+            if (plan.step === 'round' && plan.round === 'R0' && !plan.directed)
+                state.seats.forEach(cliSeat);
+            return () => this.continueRun(meeting_id);
         });
     }
     async launch(meeting_id, prepare) {
         if (this.active.has(meeting_id))
             throw { code: 'runner_active' };
+        if (this.deleting.has(meeting_id))
+            throw { code: 'not_found' };
         this.active.add(meeting_id);
         try {
             const run = await prepare();
+            this.lastErrors.delete(meeting_id);
             const started = this.setPhase(meeting_id, 'running');
             void run().then(() => this.finish(meeting_id, 'awaiting_approval'), error => this.finish(meeting_id, 'error', this.describeError(error)));
             return started;
@@ -94,6 +153,8 @@ export class HostRunner {
         }
     }
     finish(meeting_id, phase, detail = null) {
+        if (phase === 'error' && detail !== null)
+            this.lastErrors.set(meeting_id, detail);
         this.setPhase(meeting_id, phase, detail);
         this.active.delete(meeting_id);
     }
@@ -112,45 +173,95 @@ export class HostRunner {
             return `council.${error.code}`;
         return 'internal_error';
     }
-    async initialRun(meeting_id, seats) {
+    async continueRun(meeting_id) {
         const core = this.getCore();
-        await this.runRound(meeting_id, 'R0', seats);
-        await core.open_round(this.principal, { meeting_id, round: 'R1' });
-        await this.runRound(meeting_id, 'R1', seats);
-        const gate = await this.chairStep(meeting_id, 'gate', gateInstructions, gateArgs, args => core.chair_gate(this.principal, args));
-        if (gate.gate_decision_packet.body.result === 'fail')
-            await this.runRound(meeting_id, 'R2', seats);
-        await this.synthesize(meeting_id);
-    }
-    async runRound(meeting_id, round, seats, mentionText) {
-        const core = this.getCore();
-        const frozen = async () => (await core.get_state(this.principal, { meeting_id }))
-            .round_states.find(candidate => candidate.round === round)?.phase === 'frozen';
-        if (await frozen())
-            return;
-        const call = (operation, args) => {
-            if (operation === 'council.get_packets' || operation === 'council.submit_answer') {
-                return core.dispatch(operation, args, this.principal);
+        for (;;) {
+            const plan = continuation(await core.getRunnerState(this.principal, { meeting_id }));
+            switch (plan.step) {
+                case 'complete':
+                    return;
+                case 'open_r1':
+                    await core.open_round(this.principal, { meeting_id, round: 'R1' });
+                    break;
+                case 'gate':
+                    await this.chairStep(meeting_id, 'gate', gateInstructions, gateArgs, args => core.chair_gate(this.principal, args));
+                    break;
+                case 'synthesis':
+                    await this.synthesize(meeting_id);
+                    break;
+                case 'round': {
+                    const seats = plan.seats.map(cliSeat);
+                    for (const { seat_id } of plan.waive) {
+                        await core.waive_seat(this.principal, {
+                            meeting_id, round: plan.round, seat_id, reason_code: 'chair_judgment',
+                            reason_note: `Human directed this round to ${plan.directed.seat_id}.`,
+                        });
+                    }
+                    await this.runRound(meeting_id, plan.round, seats);
+                    break;
+                }
             }
-            throw new RunnerError('internal_error: driver requested an unsupported council operation');
-        };
+        }
+    }
+    async runRound(meeting_id, round, seats) {
+        const core = this.getCore();
+        const state = () => core.get_state(this.principal, { meeting_id });
+        const frozen = (snapshot) => snapshot.round_states.find(candidate => candidate.round === round)?.phase === 'frozen';
+        const pending = (snapshot, seatId) => snapshot.reception_table.some(row => row.round === round && row.seat_id === seatId && row.state === 'pending');
+        if (frozen(await state()))
+            return;
         for (const { seat_id, kind } of seats) {
+            const snapshot = await state();
+            if (frozen(snapshot))
+                break;
+            if (!pending(snapshot, seat_id))
+                continue;
             const assignment = { meeting_id, round, seat_id };
-            const input = await getSeatInput(assignment, call);
-            const prompt = mentionText === undefined ? input.prompt :
-                `Direct request from the human to @${seat_id}. Answer this request:\n${mentionText}\n\n${input.prompt}`;
+            const { input } = await core.getSeatContext(this.principal, assignment, 'deliver');
+            if (!input)
+                continue;
+            const ready = await state();
+            if (frozen(ready))
+                break;
+            if (!pending(ready, seat_id))
+                continue;
+            const submit = (operation, args) => {
+                if (operation === 'council.submit_answer')
+                    return core.submitAnswerWithInput(this.principal, args, input.receipt);
+                throw new RunnerError('internal_error: driver requested an unsupported council operation');
+            };
+            const seatPrompt = formatSeatPrompt(assignment, input.packets);
+            const prompt = input.mentionText === undefined ? seatPrompt :
+                `Direct request from the human to @${seat_id}. Answer this request:\n${input.mentionText}\n\n${seatPrompt}`;
             try {
-                await runCliSeat({ ...assignment, prompt }, this.cliConfig(kind), call, this.execute);
+                await runCliSeat({ ...assignment, prompt }, this.cliConfig(kind), submit, this.execute);
             }
             catch (error) {
+                if (error instanceof CliExecutionError) {
+                    const failed = await state();
+                    if (!frozen(failed) && pending(failed, seat_id)) {
+                        const waiver = {
+                            ...assignment, reason_code: error.disposition, reason_note: error.message.slice(0, 200),
+                        };
+                        try {
+                            await core.waive_seat(this.principal, waiver);
+                        }
+                        catch (waiveError) {
+                            if (!record(waiveError) || waiveError.code !== 'invalid_state')
+                                throw waiveError;
+                            if (frozen(await state()))
+                                break;
+                        }
+                    }
+                    continue;
+                }
                 if (error instanceof Error)
                     throw new RunnerError(`seat_driver_error: ${seat_id} failed in ${round}`);
                 throw error;
             }
-            await input.acknowledge();
         }
         // The core freezes the round synchronously when the final required seat is resolved.
-        if (!(await frozen())) {
+        if (!frozen(await state())) {
             throw new RunnerError(`barrier_not_reached: ${round} is still open`);
         }
     }
@@ -169,7 +280,10 @@ export class HostRunner {
             try {
                 output = await this.execute(this.cliConfig('codex'), `${instructions}${retry}\n\n${packets}`);
             }
-            catch {
+            catch (error) {
+                if (error instanceof CliExecutionError) {
+                    throw new RunnerError(`chair_driver_error: the ${stage} call failed (${error.disposition}: ${error.message})`);
+                }
                 throw new RunnerError(`chair_driver_error: the ${stage} call failed`);
             }
             let args;
