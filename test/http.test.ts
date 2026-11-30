@@ -157,7 +157,16 @@ test('reports cached executor health without waiting for the executor', async ()
     await vi.waitFor(async () => expect(await health()).toEqual(available));
     expect(fetchHealth).toHaveBeenCalledTimes(1);
 
-    for (const body of [{ ok: true, kinds: { codex: false } }, { ok: true, kinds: {} }, { ok: true }]) {
+    // On expiry a read returns the last report (stale-while-revalidate) while the
+    // refresh runs; the refresh's reply then replaces it.
+    now += 5000;
+    expect(await health()).toEqual(available);
+    reply(Response.json({ ok: true, kinds: { codex: false } }));
+    // Let the response body parse and the cache update before expiring it.
+    await new Promise(resolve => setImmediate(resolve));
+    expect(await health()).toEqual(unavailable);
+
+    for (const body of [{ ok: true, kinds: {} }, { ok: true }]) {
       now += 5000;
       expect(await health()).toEqual(unavailable);
       reply(Response.json(body));
@@ -169,6 +178,8 @@ test('reports cached executor health without waiting for the executor', async ()
     now += 5000;
     fetchHealth.mockRejectedValueOnce(new TypeError('Connection refused'));
     expect(await health()).toEqual(unavailable);
+    // Let the rejection land in the cache before reading again.
+    await new Promise(resolve => setImmediate(resolve));
     expect(await health()).toEqual(unavailable);
     expect(fetchHealth).toHaveBeenCalledTimes(5);
 
