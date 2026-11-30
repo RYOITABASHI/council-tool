@@ -131,24 +131,57 @@ class CouncilHostService : Service() {
   }
 
   private fun importCouncilStore() {
-    val home = File(filesDir, "council-home")
+    val result = mutableListOf("timestamp=${System.currentTimeMillis()}")
+    var external: File? = null
+    lateinit var home: File
     var temporary: File? = null
     var backup: File? = null
     var installed = false
     try {
-      val external = getExternalFilesDir(null) ?: return
-      val staging = File(external, "council-migration")
-      if (!staging.exists() || !File(staging, "manifest.json").exists()) return
+      result += "stage=resolve external files directory"
+      external = getExternalFilesDir(null)
+      result += "externalDir=${external?.absolutePath ?: "unavailable"}"
+      val primary = external?.let { File(it, "council-migration") }
+      val stagingExists = primary?.exists()
+      result += "staging.exists()=${stagingExists ?: "unavailable"}"
+      val manifestExists = primary?.let { File(it, "manifest.json").exists() }
+      result += "manifest.exists()=${manifestExists ?: "unavailable"}"
 
+      val staging = if (primary != null && stagingExists == true) {
+        if (manifestExists != true) {
+          result += "outcome=no-op (primary staging manifest missing)"
+          return
+        }
+        primary
+      } else {
+        val fallback = File("/storage/emulated/0/Android/data/$packageName/files/council-migration")
+        result += "stage=probe fallback"
+        result += "fallbackPath=${fallback.absolutePath}"
+        result += "fallback.staging.exists()=${fallback.exists()}"
+        val fallbackManifestExists = File(fallback, "manifest.json").exists()
+        result += "fallback.manifest.exists()=$fallbackManifestExists"
+        if (!fallbackManifestExists) {
+          result += "outcome=no-op (fallback staging manifest missing)"
+          return
+        }
+        fallback
+      }
+      result += "matchedPath=${staging.absolutePath}"
+
+      result += "stage=create temporary store"
+      home = File(filesDir, "council-home")
       val importDir = File(filesDir, "council-home-import-${UUID.randomUUID()}")
       check(importDir.mkdir()) { "Unable to create the temporary Council store" }
       temporary = importDir
+      result += "stage=copy staging"
       Log.i(TAG, "Copying staged Council store to ${importDir.name}")
       check(staging.copyRecursively(importDir, overwrite = true)) { "Unable to copy the staged Council store" }
 
+      result += "stage=inspect current store"
       if (home.exists()) {
         val entries = checkNotNull(home.list()) { "Unable to list the current Council store" }
         if (entries.isNotEmpty()) {
+          result += "stage=prune older backups"
           val backups = checkNotNull(filesDir.listFiles { file ->
             file.name.startsWith("council-home-backup-")
           }) { "Unable to list Council store backups" }
@@ -156,6 +189,7 @@ class CouncilHostService : Service() {
             Log.i(TAG, "Removing older Council store backup ${older.name}")
             check(older.deleteRecursively()) { "Unable to remove Council store backup ${older.name}" }
           }
+          result += "stage=back up current store"
           val destination = File(filesDir, "council-home-backup-${System.currentTimeMillis()}")
           Log.i(TAG, "Moving current Council store to ${destination.name}")
           check(home.renameTo(destination)) { "Unable to back up the current Council store" }
@@ -163,26 +197,42 @@ class CouncilHostService : Service() {
         }
       }
 
+      result += "stage=install staged store"
       Log.i(TAG, "Installing staged Council store")
       check(importDir.renameTo(home)) { "Unable to install the staged Council store" }
       installed = true
+      result += "stage=remove staging"
       Log.i(TAG, "Removing consumed Council migration staging directory")
       check(staging.deleteRecursively()) { "Unable to remove the consumed Council migration staging directory" }
       Log.i(TAG, "Council store migration complete")
+      result += "outcome=success"
+      result += "backup=${backup?.name ?: "none"}"
     } catch (error: Exception) {
+      result += "outcome=failure"
+      result += "exception=${error.javaClass.name}: ${error.message}"
       Log.w(TAG, "Council store migration failed", error)
       if (!installed) {
         backup?.let { previous ->
+          result += "stage=restore previous store"
           if (previous.renameTo(home)) {
+            result += "restore=success"
             Log.i(TAG, "Restored the previous Council store")
           } else {
+            result += "restore=failure"
             Log.e(TAG, "Unable to restore the previous Council store from ${previous.name}")
           }
         }
         temporary?.let { directory ->
+          result += "stage=remove temporary store"
           if (!directory.deleteRecursively()) {
             Log.w(TAG, "Unable to remove temporary Council store ${directory.name}")
           }
+        }
+      }
+    } finally {
+      runCatching {
+        external?.let {
+          File(it, "council-migration-result.txt").writeText(result.joinToString("\n", postfix = "\n"))
         }
       }
     }
