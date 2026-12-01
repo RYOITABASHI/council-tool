@@ -797,9 +797,39 @@ it.each(spawnCuts)('fails closed and reopens after xattr failure at %s', (_, mat
   expect(forcedStore().load().checkpoint).toEqual(generation ? checkpoint : undefined);
 });
 
+it('retries both nonce tools under /system/bin with Toybox semantics', () => {
+  vi.stubEnv('COUNCIL_TEST_XATTR_DIALECT', 'toybox');
+  const retried = new Set<string>();
+  let primary: { command: string; args: string[]; options: childProcess.SpawnSyncOptions } | undefined;
+  childProcess.spawnSync = ((command: string, args: string[], options: childProcess.SpawnSyncOptions) => {
+    if (command === '/bin/getfattr' || command === '/bin/setfattr') {
+      primary = { command, args, options };
+      return { pid: 0, status: null, signal: null, stdout: '', stderr: '', output: [],
+        error: Object.assign(new Error('missing attr executable'), { code: 'ENOENT' }) };
+    }
+    if (command === '/system/bin/getfattr' || command === '/system/bin/setfattr') {
+      expect(primary).toEqual({ command: command.slice('/system'.length), args, options });
+      retried.add(command);
+      primary = undefined;
+      // Exercise the Toybox transport even on hosts that have GNU attr installed.
+      const exists = vi.spyOn(fs, 'existsSync').mockReturnValueOnce(false);
+      try {
+        return originalSpawn(command.slice('/system'.length), args, options);
+      } finally {
+        exists.mockRestore();
+      }
+    }
+    return originalSpawn(command, args, options);
+  }) as typeof childProcess.spawnSync;
+  syncBuiltinESMExports();
+  forcedStore().commit([], checkpoint);
+  expect(forcedStore().load().checkpoint).toEqual(checkpoint);
+  expect(retried).toEqual(new Set(['/system/bin/getfattr', '/system/bin/setfattr']));
+});
+
 it('reports the missing xattr executable before publishing any fallback artifacts', () => {
   childProcess.spawnSync = ((command: string, args: string[], options: childProcess.SpawnSyncOptions) => {
-    if (command === '/bin/setfattr') {
+    if (command === '/bin/setfattr' || command === '/system/bin/setfattr') {
       return { pid: 0, status: null, signal: null, stdout: '', stderr: '', output: [],
         error: Object.assign(new Error('missing attr executable'), { code: 'ENOENT' }) };
     }

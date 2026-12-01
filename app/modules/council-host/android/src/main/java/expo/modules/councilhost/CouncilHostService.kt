@@ -177,6 +177,32 @@ class CouncilHostService : Service() {
       Log.i(TAG, "Copying staged Council store to ${importDir.name}")
       check(staging.copyRecursively(importDir, overwrite = true)) { "Unable to copy the staged Council store" }
 
+      val xattrManifest = File(importDir, "council-xattrs.json")
+      if (xattrManifest.exists()) {
+        result += "stage=apply xattrs"
+        val manifest = JSONObject(xattrManifest.readText())
+        require(manifest.get("version") == 1) { "Unsupported Council xattr manifest version" }
+        val entries = manifest.getJSONArray("entries")
+        val importRoot = importDir.canonicalFile.toPath()
+        for (index in 0 until entries.length()) {
+          val entry = entries.getJSONObject(index)
+          val path = entry.get("path")
+          require(path is String && path.isNotEmpty() && '\u0000' !in path &&
+            !File(path).isAbsolute && ".." !in path.split('/')) { "Invalid xattr path at entry $index" }
+          val target = File(importDir, path).canonicalFile
+          require(target.toPath().startsWith(importRoot)) { "Invalid xattr path at entry $index" }
+          val name = entry.get("name")
+          require(name is String && name == "user.council_store_identity") { "Invalid xattr name at entry $index" }
+          val value = entry.get("value")
+          require(value is String) { "Invalid xattr value at entry $index" }
+          Os.setxattr(target.path, name, value.toByteArray(Charsets.UTF_8), 0)
+        }
+        check(xattrManifest.delete()) { "Unable to remove the Council xattr manifest" }
+        result += "xattrs=${entries.length()}"
+      } else {
+        result += "xattrs=absent"
+      }
+
       result += "stage=inspect current store"
       if (home.exists()) {
         val entries = checkNotNull(home.list()) { "Unable to list the current Council store" }

@@ -184,10 +184,21 @@ export function copyExclusive(source, expected, destination, parentFd, digest, v
     }
 }
 function spawnNonceTool(fd, check, install) {
+    const tool = install === undefined ? 'getfattr' : 'setfattr';
     const args = install === undefined ? ['--only-values', '-n', nonceAttribute] : ['-n', nonceAttribute, '-v', install];
+    args.push('--', descriptorPath(3));
     check();
-    const result = spawnSync(install === undefined ? '/bin/getfattr' : '/bin/setfattr', [...args, '--', descriptorPath(3)], { stdio: ['ignore', 'pipe', 'pipe', fd], env: { ...process.env, LC_ALL: 'C' }, encoding: 'utf8' });
+    const options = {
+        stdio: ['ignore', 'pipe', 'pipe', fd],
+        env: { ...process.env, LC_ALL: 'C' },
+        encoding: 'utf8',
+    };
+    let result = spawnSync(`/bin/${tool}`, args, options);
     check();
+    if (result.error && errno(result.error) === 'ENOENT') {
+        result = spawnSync(`/system/bin/${tool}`, args, options);
+        check();
+    }
     return result;
 }
 let nonceDialect;

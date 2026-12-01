@@ -2,7 +2,7 @@ import {
   closeSync, constants, copyFileSync, fchmodSync, fstatSync, fsyncSync, ftruncateSync, linkSync, lstatSync,
   mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync, writeSync,
 } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 
@@ -192,12 +192,21 @@ export function copyExclusive(source: string, expected: EntryIdentity, destinati
 }
 
 function spawnNonceTool(fd: number, check: () => void, install?: string) {
+  const tool = install === undefined ? 'getfattr' : 'setfattr';
   const args = install === undefined ? ['--only-values', '-n', nonceAttribute] : ['-n', nonceAttribute, '-v', install];
+  args.push('--', descriptorPath(3));
   check();
-  const result = spawnSync(install === undefined ? '/bin/getfattr' : '/bin/setfattr',
-    [...args, '--', descriptorPath(3)],
-    { stdio: ['ignore', 'pipe', 'pipe', fd], env: { ...process.env, LC_ALL: 'C' }, encoding: 'utf8' });
+  const options: SpawnSyncOptionsWithStringEncoding = {
+    stdio: ['ignore', 'pipe', 'pipe', fd],
+    env: { ...process.env, LC_ALL: 'C' },
+    encoding: 'utf8',
+  };
+  let result = spawnSync(`/bin/${tool}`, args, options);
   check();
+  if (result.error && errno(result.error) === 'ENOENT') {
+    result = spawnSync(`/system/bin/${tool}`, args, options);
+    check();
+  }
   return result;
 }
 
