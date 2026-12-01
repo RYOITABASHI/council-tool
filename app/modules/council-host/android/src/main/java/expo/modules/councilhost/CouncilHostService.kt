@@ -349,8 +349,8 @@ class CouncilHostService : Service() {
     val builder = nodeBuilder(root, linkerDir, "start.mjs", home, home)
     builder.environment().apply {
       put("COUNCIL_HOME", home.absolutePath)
-      put("COUNCIL_PRINCIPAL", "human")
-      put("COUNCIL_HUMAN_PRINCIPALS", "human")
+      put("COUNCIL_PRINCIPAL", "host:operator")
+      put("COUNCIL_HUMAN_PRINCIPALS", "host:operator")
       put("COUNCIL_HTTP_HOST", CouncilHost.HOST)
       put("COUNCIL_HTTP_PORT", CouncilHost.PORT.toString())
       put("COUNCIL_HTTP_TOKEN", CouncilHost.token(this@CouncilHostService))
