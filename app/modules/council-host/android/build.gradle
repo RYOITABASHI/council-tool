@@ -17,11 +17,35 @@ def fetchCouncilNode = tasks.register('fetchCouncilNode', Exec) {
   commandLine 'bash', new File(appScripts, 'fetch-council-node.sh'), generatedJniLibsDir
 }
 
+def generatedCodexJniLibsDir = new File(layout.buildDirectory.get().asFile, 'generated/councilCodex/jniLibs')
+def fetchCouncilCodex = tasks.register('fetchCouncilCodex', Exec) {
+  inputs.files(new File(appScripts, 'fetch-council-codex.sh'), new File(appScripts, 'codex.lock'))
+  outputs.dir(generatedCodexJniLibsDir)
+  commandLine 'bash', new File(appScripts, 'fetch-council-codex.sh'), generatedCodexJniLibsDir
+}
+
 android {
   namespace 'expo.modules.councilhost'
-  sourceSets.main.jniLibs.srcDir(generatedJniLibsDir)
+  sourceSets.main.jniLibs.srcDirs(generatedJniLibsDir, generatedCodexJniLibsDir)
+  packaging.jniLibs.keepDebugSymbols.add("**/libcouncil_codex.so")
 }
 
 tasks.named('preBuild').configure {
-  dependsOn(fetchCouncilNode)
+  dependsOn(fetchCouncilNode, fetchCouncilCodex)
+}
+
+// Package the proprietary artifact explicitly for Claude-enabled builds.
+if (providers.gradleProperty('councilBundleClaude').orNull == 'true') {
+  def claudeJniLibsDir = new File(layout.buildDirectory.get().asFile, 'generated/councilHost/claudeJniLibs')
+  def fetchCouncilClaude = tasks.register('fetchCouncilClaude', Exec) {
+    inputs.files(new File(appScripts, 'fetch-council-claude.sh'), new File(appScripts, 'claude.lock'))
+    inputs.property('muslCompiler', providers.environmentVariable('COUNCIL_MUSL_CC').orElse('aarch64-linux-gnu-gcc'))
+    outputs.dir(claudeJniLibsDir)
+    commandLine 'bash', new File(appScripts, 'fetch-council-claude.sh'), claudeJniLibsDir
+  }
+  android.sourceSets.main.jniLibs.srcDir(claudeJniLibsDir)
+  android.packaging.jniLibs.keepDebugSymbols.add('**/libcouncil_claude.so')
+  android.packaging.jniLibs.keepDebugSymbols.add('**/libcouncil_ld_musl.so')
+  android.packaging.jniLibs.keepDebugSymbols.add('**/libcouncil_libc_musl.so')
+  tasks.named('preBuild').configure { dependsOn(fetchCouncilClaude) }
 }

@@ -1,4 +1,6 @@
+import { createCliEnvironment } from './cli-env.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { startClaudeProxy } from './claude.js';
 import type { Round } from '../core/types.js';
 import type { AnswerBody, Packet } from '../packet/types.js';
 export { createMcpToolCaller } from './mcp-client.js';
@@ -40,6 +42,8 @@ export interface CliSeatConfig {
   command?: string;
   args?: readonly string[];
   cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  claudeLauncherEnv?: NodeJS.ProcessEnv;
   timeoutMs?: number;
   outputLimitBytes?: number;
 }
@@ -135,7 +139,7 @@ export async function runCli(config: CliSeatConfig, prompt: string): Promise<str
   return result.stdout;
 }
 
-export function runCliProcess(config: CliSeatConfig, prompt: string): Promise<
+export async function runCliProcess(config: CliSeatConfig, prompt: string): Promise<
   { stdout: string; stderrTail: string } | { error: CliExecutionError; stderrTail: string }
 > {
   const preset = CLI_PRESETS[config.kind];
@@ -143,6 +147,15 @@ export function runCliProcess(config: CliSeatConfig, prompt: string): Promise<
   const args = config.args ?? preset.args;
   const { timeoutMs = DEFAULT_EXECUTION_BOUNDS.timeoutMs, outputLimitBytes = DEFAULT_EXECUTION_BOUNDS.outputLimitBytes } = config;
   const deadline = performance.now() + timeoutMs;
+  const baseEnv = createCliEnvironment(config.env ?? process.env);
+  let launcher: Awaited<ReturnType<typeof startClaudeProxy>> | undefined;
+  if (config.claudeLauncherEnv) {
+    try {
+      launcher = await startClaudeProxy(createCliEnvironment({ ...baseEnv, ...config.claudeLauncherEnv }), timeoutMs);
+    } catch (cause) {
+      return { error: new CliExecutionError('execution_error', 'Could not start Claude proxy', { cause }), stderrTail: '' };
+    }
+  }
   return new Promise(resolve => {
     let settled = false;
     let timeoutTimer: NodeJS.Timeout | undefined;
@@ -154,10 +167,14 @@ export function runCliProcess(config: CliSeatConfig, prompt: string): Promise<
     function settle(result: string | CliExecutionError) {
       if (settled) return;
       settled = true;
+      launcher?.stop();
       clearTimeout(timeoutTimer);
       clearTimeout(killTimer);
-      const stderrTail = stderr.toString('utf8');
-      resolve(typeof result === 'string' ? { stdout: result, stderrTail } : { error: result, stderrTail });
+      const tail = stderr.toString('utf8');
+      const stderrTail = launcher?.redact(tail) ?? tail;
+      resolve(typeof result === 'string'
+        ? { stdout: launcher?.redact(result) ?? result, stderrTail }
+        : { error: result, stderrTail });
     }
 
     function startError(cause: unknown) {
@@ -169,7 +186,7 @@ export function runCliProcess(config: CliSeatConfig, prompt: string): Promise<
 
     let child: ChildProcessWithoutNullStreams;
     try {
-      const env = { ...process.env };
+      const env = launcher?.env ?? baseEnv;
       delete env.COUNCIL_EXECUTOR_TOKEN;
       child = spawn(command, args, { cwd: config.cwd, env, stdio: 'pipe', detached: true });
     } catch (cause) {
@@ -243,7 +260,8 @@ export function runCliProcess(config: CliSeatConfig, prompt: string): Promise<
         if (!signalGroup(0)) settle(termination);
       } else if (code !== 0 || signal) {
         const reason = signal ? `signal ${signal}` : `exit code ${code}`;
-        const tail = stderr.toString('utf8').trim();
+        const output = stderr.toString('utf8').trim();
+        const tail = launcher?.redact(output) ?? output;
         settle(new CliExecutionError('execution_error', `${command} failed with ${reason}${tail ? `: ${tail}` : ''}`));
       } else if (inputError) {
         settle(new CliExecutionError('execution_error', `Could not send the prompt to ${command}`, { cause: inputError }));

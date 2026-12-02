@@ -1,0 +1,5 @@
+claude 2.1.331 36bd0de0054eb2deff83d62b883e342a443aa3a82d030ec80dc7f9554df2a8d1 https://downloads.claude.ai/claude-code-releases/2.1.331/linux-arm64-musl/claude
+# Alpine v3.22 main aarch64
+# name version apk_datahash loader_sha256 apk_size apk_url
+musl 1.2.5-r13 2d85c69857f84c63b8cfcf1168ecadf0f50767e29ae25d55dfa884d2092653e5 42fb025bc758b76e60e7b3b0fcdcfab93b6ba1694b363244c2e8e6f51847e28c 418149 https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/musl-1.2.5-r13.apk
+# フォールバック B（文書のみ）: 端末実物のローダと libc を供給に流用する案。

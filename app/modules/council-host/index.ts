@@ -16,7 +16,24 @@ export interface InternalExecutorStatus {
   restartCount: number;
 }
 
+export interface CodexLoginStatus {
+  state: 'idle' | 'starting' | 'awaiting_browser' | 'signed_in' | 'failed' | 'timed_out' | 'unavailable';
+  url: string | null;
+  code: string | null;
+}
+
+export interface ClaudeLoginStatus {
+  available: boolean;
+  signedIn: boolean;
+  state: 'idle' | 'starting' | 'waiting' | 'signed_in' | 'error';
+  url: string | null;
+}
+
 interface CouncilHostModule {
+  startCodexLogin?(): Promise<void>;
+  getCodexLoginStatus?(): Promise<CodexLoginStatus>;
+  startClaudeLogin?(): Promise<void>;
+  getClaudeLoginStatus?(): Promise<ClaudeLoginStatus>;
   getStatus(): Promise<HostStatus>;
   start(): Promise<void>;
   stop(): Promise<void>;

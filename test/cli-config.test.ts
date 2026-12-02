@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { expect, test } from 'vitest';
-import { assertCliCommandsResolvable, resolveCliConfigs, resolveExecutionBounds } from '../src/http/cli-config.js';
+import { assertCliCommandsResolvable, cliCommandResolvable, resolveCliConfigs, resolveExecutionBounds } from '../src/http/cli-config.js';
 
 const bareConfigs = {
   codex: { kind: 'codex' },
@@ -73,6 +73,30 @@ test('checks a command with a slash directly and rejects directories', () => {
 
   const directoryEnv = { COUNCIL_CODEX_COMMAND: dirname(process.execPath) };
   expect(() => assertCliCommandsResolvable(directoryEnv, resolveCliConfigs(directoryEnv))).toThrow();
+});
+
+test('resolves the complete bundled Claude command for execution and health, with override priority', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'council-claude-config-'));
+  const env = { COUNCIL_NATIVE_LIB_DIR: dir, COUNCIL_CLAUDE_ARGS: '-p --verbose' };
+  const loader = join(dir, 'libcouncil_ld_musl.so');
+  const binary = join(dir, 'libcouncil_claude.so');
+  try {
+    symlinkSync(process.execPath, binary);
+    symlinkSync(process.execPath, loader);
+    expect(resolveCliConfigs(env).claude.command).toBeUndefined();
+    symlinkSync(process.execPath, join(dir, 'libcouncil_libc_musl.so'));
+
+    const configs = resolveCliConfigs(env);
+    expect(configs.claude).toEqual({
+      kind: 'claude', command: loader, args: ['--library-path', dir, binary, '-p', '--verbose'],
+    });
+    expect(cliCommandResolvable(env, configs, 'claude')).toEqual({ command: loader, resolvable: true });
+    expect(resolveCliConfigs({ ...env, COUNCIL_CLAUDE_COMMAND: 'custom-claude' }).claude).toEqual({
+      kind: 'claude', command: 'custom-claude', args: ['-p', '--verbose'],
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('applies execution bounds to both CLI kinds', () => {

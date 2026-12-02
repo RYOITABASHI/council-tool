@@ -98,6 +98,7 @@ export function createExecutorServer(env: NodeJS.ProcessEnv = process.env) {
     try {
       const result = await runCliProcess({
         ...configs[body.kind],
+        env: { ...process.env, ...env },
         timeoutMs: Math.min(body.timeoutMs, bounds.timeoutMs),
         outputLimitBytes: Math.min(body.outputLimitBytes, bounds.outputLimitBytes),
       }, body.prompt);
