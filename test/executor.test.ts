@@ -194,6 +194,32 @@ test('executor enforces timeout and returns only the stderr tail on CLI failure'
   });
 });
 
+test('executor saves a failed Codex trace without exposing full output over HTTP', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'council-executor-diagnostics-'));
+  try {
+    stubExecutor(createExecutorServer({
+      COUNCIL_EXECUTOR_TOKEN: token,
+      COUNCIL_CODEX_COMMAND: process.execPath,
+      COUNCIL_CODEX_ARGS: "-e require('node:fs').writeSync(1,'partial');require('node:fs').writeSync(2,'head'+'x'.repeat(4096));process.exit(17)",
+      COUNCIL_CODEX_DIAGNOSTICS_DIR: dir,
+    }));
+    const response = await fetch(url + '/execute', {
+      method: 'POST', headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(request),
+    });
+    expect(await response.json()).toEqual({
+      disposition: 'execution_error', stdout: '', stderr_tail: 'x'.repeat(4096),
+    });
+    expect(await (await fetch(url + '/health')).json()).toMatchObject({
+      kinds: { codex: false }, last_outcomes: { codex: { disposition: 'execution_error' } },
+    });
+    const [trace] = await readdir(dir);
+    expect(await readFile(join(dir, trace, 'stdout.log'), 'utf8')).toBe('partial');
+    expect(await readFile(join(dir, trace, 'stderr.log'), 'utf8')).toBe('head' + 'x'.repeat(4096));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('executor claim enforces the same request guards as facade pairing', async () => {
   const home = await mkdtemp(join(tmpdir(), 'council-executor-'));
   try {

@@ -88,5 +88,8 @@ async function startLoginProxy(parent: NodeJS.ProcessEnv, name: string, script: 
       env[key] = parent.COUNCIL_CA_BUNDLE;
     }
   }
-  return { env, stop, redact: (text: string) => text.replaceAll(secret, '[redacted]') };
+  return {
+    env, stop, redact: (text: string) => text.replaceAll(secret, '[redacted]'),
+    diagnosticRedactions: [secret, Buffer.from('council:' + secret).toString('base64')],
+  };
 }

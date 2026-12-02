@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
@@ -74,6 +74,50 @@ test('classifies nonzero exit and retains only the last 4096 stderr bytes', asyn
     .rejects.toMatchObject({
       disposition: 'execution_error', message: `${process.execPath} failed with exit code 3: ${'x'.repeat(4096)}`,
     });
+});
+
+test('retains both complete streams for concurrent Codex failures when diagnostics are enabled', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'council-codex-diagnostics-'));
+  const env = { COUNCIL_CODEX_DIAGNOSTICS_DIR: dir };
+  try {
+    await expect(node("require('node:fs').writeSync(1, 'success' + String.fromCharCode(10))", { env })).resolves.toBe('success\n');
+    await expect(node('process.exit(1)', { env, kind: 'claude' })).rejects.toMatchObject({
+      disposition: 'execution_error',
+    });
+    expect(readdirSync(dir)).toEqual([]);
+
+    const results = await Promise.allSettled(['a', 'b'].map(value => node(`
+      const fs = require('node:fs');
+      fs.writeSync(1, 'out:' + process.argv[1].repeat(5000));
+      fs.writeSync(2, 'err:' + process.argv[1].repeat(5000));
+      process.exit(3);
+    `, { env }, [value])));
+    for (const result of results) {
+      expect(result).toMatchObject({ status: 'rejected', reason: { disposition: 'execution_error' } });
+      if (result.status === 'rejected') expect(result.reason.message).not.toContain('err:');
+    }
+    const traces = readdirSync(dir).map(name => {
+      const trace = join(dir, name);
+      expect(JSON.parse(readFileSync(join(trace, 'status.json'), 'utf8'))).toMatchObject({
+        disposition: 'execution_error', exitCode: 3, proxy: false, cwd: process.cwd(),
+      });
+      return [readFileSync(join(trace, 'stdout.log'), 'utf8'), readFileSync(join(trace, 'stderr.log'), 'utf8')];
+    });
+    expect(traces.sort()).toEqual(['a', 'b'].map(value => ['out:' + value.repeat(5000), 'err:' + value.repeat(5000)]));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a diagnostics directory error preserves the CLI failure', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'council-codex-diagnostics-'));
+  try {
+    await expect(node("require('node:fs').writeSync(2, 'original error'); process.exit(3)", {
+      env: { COUNCIL_CODEX_DIAGNOSTICS_DIR: join(dir, 'missing') },
+    })).rejects.toMatchObject({ disposition: 'execution_error', message: expect.stringContaining('original error') });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('returns successful stdout verbatim', async () => {
