@@ -44,6 +44,8 @@ export function resolveCliConfigs(env) {
         if (env[executionBoundVars.outputLimitBytes]?.trim())
             configs[kind].outputLimitBytes = bounds.outputLimitBytes;
     }
+    if (env.COUNCIL_CODEX_PROXY_SCRIPT)
+        configs.codex.codexLauncherEnv = env;
     if (env.COUNCIL_CLAUDE_PROXY_SCRIPT)
         configs.claude.claudeLauncherEnv = env;
     const bundle = configs.claude.command ? undefined : bundledClaude(env);

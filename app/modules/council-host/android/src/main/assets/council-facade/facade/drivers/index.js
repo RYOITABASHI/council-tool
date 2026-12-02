@@ -1,6 +1,6 @@
 import { createCliEnvironment } from './cli-env.js';
 import { spawn } from 'node:child_process';
-import { startClaudeProxy } from './claude.js';
+import { startClaudeProxy, startCodexProxy } from './claude.js';
 export { createMcpToolCaller } from './mcp-client.js';
 export const CLI_PRESETS = {
     codex: { command: 'codex', args: ['exec', '--skip-git-repo-check', '-'] },
@@ -112,12 +112,14 @@ export async function runCliProcess(config, prompt) {
     const deadline = performance.now() + timeoutMs;
     const baseEnv = createCliEnvironment(config.env ?? process.env);
     let launcher;
-    if (config.claudeLauncherEnv) {
+    const launcherEnv = config.kind === 'codex' ? config.codexLauncherEnv : config.claudeLauncherEnv;
+    if (launcherEnv) {
+        const startProxy = config.kind === 'codex' ? startCodexProxy : startClaudeProxy;
         try {
-            launcher = await startClaudeProxy(createCliEnvironment({ ...baseEnv, ...config.claudeLauncherEnv }), timeoutMs);
+            launcher = await startProxy(createCliEnvironment({ ...baseEnv, ...launcherEnv }), timeoutMs);
         }
         catch (cause) {
-            return { error: new CliExecutionError('execution_error', 'Could not start Claude proxy', { cause }), stderrTail: '' };
+            return { error: new CliExecutionError('execution_error', `Could not start ${config.kind === 'codex' ? 'Codex' : 'Claude'} proxy`, { cause }), stderrTail: '' };
         }
     }
     return new Promise(resolve => {
