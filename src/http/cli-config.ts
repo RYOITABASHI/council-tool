@@ -1,6 +1,7 @@
-import { accessSync, constants, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, statSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { CLI_PRESETS, DEFAULT_EXECUTION_BOUNDS, type CliSeatConfig } from '../drivers/index.js';
+import { bundledClaude } from '../drivers/claude.js';
 import { resolveRemoteExecutor } from '../drivers/remote.js';
 
 const executionBoundVars = {
@@ -29,15 +30,23 @@ export function resolveCliConfigs(env: NodeJS.ProcessEnv): Record<'codex' | 'cla
     claude: { kind: 'claude' },
   };
   const bounds = resolveExecutionBounds(env);
+  const bundledCodex = env.COUNCIL_NATIVE_LIB_DIR && join(env.COUNCIL_NATIVE_LIB_DIR, 'libcouncil_codex.so');
   for (const kind of ['codex', 'claude'] as const) {
     const prefix = `COUNCIL_${kind.toUpperCase()}`;
     const command = env[`${prefix}_COMMAND`]?.trim();
     const args = env[`${prefix}_ARGS`]?.trim();
     if (command) configs[kind].command = command;
+    else if (kind === 'codex' && bundledCodex && existsSync(bundledCodex)) configs[kind].command = bundledCodex;
     // Arguments are whitespace-split with no quoting or escaping support.
     if (args) configs[kind].args = args.split(/\s+/);
     if (env[executionBoundVars.timeoutMs]?.trim()) configs[kind].timeoutMs = bounds.timeoutMs;
     if (env[executionBoundVars.outputLimitBytes]?.trim()) configs[kind].outputLimitBytes = bounds.outputLimitBytes;
+  }
+  if (env.COUNCIL_CLAUDE_PROXY_SCRIPT) configs.claude.claudeLauncherEnv = env;
+  const bundle = configs.claude.command ? undefined : bundledClaude(env);
+  if (bundle) {
+    configs.claude.command = bundle.command;
+    configs.claude.args = [...bundle.args, ...(configs.claude.args ?? CLI_PRESETS.claude.args)];
   }
   return configs;
 }
@@ -51,7 +60,7 @@ function isExecutableFile(path: string): boolean {
   }
 }
 
-/** The one resolution rule shared by the startup assertion and /health: env overrides, then PATH. */
+/** Check whether the command selected by resolveCliConfigs can run. */
 export function cliCommandResolvable(
   env: NodeJS.ProcessEnv,
   configs: ReturnType<typeof resolveCliConfigs>,

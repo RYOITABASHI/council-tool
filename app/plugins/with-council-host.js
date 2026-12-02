@@ -14,6 +14,7 @@ module.exports = function withCouncilHost(config) {
   config = withAndroidManifest(config, mod => {
     const application = AndroidConfig.Manifest.getMainApplicationOrThrow(mod.modResults);
     AndroidConfig.Permissions.ensurePermissions(mod.modResults, permissions);
+    application.$['android:allowBackup'] = 'false';
     application.$['android:extractNativeLibs'] = 'true';
     application.$['android:usesCleartextTraffic'] = 'true';
     application.service = (application.service ?? []).filter(entry => entry.$['android:name'] !== serviceName);

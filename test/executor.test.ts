@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, request as httpRequest, type Server } from 'node:http';
@@ -32,7 +32,7 @@ function stubExecutor(server: Server, remoteAddress = '127.0.0.1') {
 afterEach(() => vi.unstubAllGlobals());
 
 const token = 'executor-test';
-const request = { kind: 'codex', prompt: '{raw answer', timeout_ms: 1000, output_limit_bytes: 64 };
+const request = { kind: 'codex', prompt: '{raw answer', timeout_ms: 5000, output_limit_bytes: 64 };
 
 test('routes only selected kinds and sends the authenticated F-E request', async () => {
   const received: unknown[] = [];
@@ -43,7 +43,7 @@ test('routes only selected kinds and sends the authenticated F-E request', async
     res.end(JSON.stringify({ disposition: 'completed', stdout: request.prompt, stderr_tail: '' }));
   }));
   const execute = createSeatExecutor({ COUNCIL_EXECUTOR_URL: url, COUNCIL_EXECUTOR_TOKEN: token, COUNCIL_EXECUTOR_KINDS: 'codex' });
-  await expect(execute({ kind: 'codex', command: 'unused', timeoutMs: 1000, outputLimitBytes: 64 }, request.prompt))
+  await expect(execute({ kind: 'codex', command: 'unused', timeoutMs: request.timeout_ms, outputLimitBytes: 64 }, request.prompt))
     .resolves.toBe(request.prompt);
   await expect(execute({ kind: 'claude', command: '/bin/cat', args: [] }, 'local')).resolves.toBe('local');
   expect(received).toEqual(['POST', '/execute', `Bearer ${token}`, request]);
@@ -107,6 +107,46 @@ test('executor health adds the internal marker only for the correct bearer token
   expect(await health()).toEqual(publicHealth);
   expect(await health('Bearer wrong')).toEqual(publicHealth);
   expect(await health(`Bearer ${token}`)).toEqual({ ...publicHealth, internal: true });
+});
+
+test('bundled Codex is resolved by health and execution with the private CLI environment', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'council-codex-'));
+  try {
+    const binary = join(directory, 'libcouncil_codex.so');
+    const ca = join(directory, 'ca-certificates.crt');
+    await writeFile(binary, `#!/bin/sh
+IFS= read -r prompt
+printf '%s\\n' "$HOME" "$CODEX_HOME" "$TMPDIR" "$SSL_CERT_DIR" "$SSL_CERT_FILE" "$NODE_EXTRA_CA_CERTS" "$CURL_CA_BUNDLE" "$REQUESTS_CA_BUNDLE" "\${COUNCIL_EXECUTOR_TOKEN-unset}"
+`, { mode: 0o700 });
+    await writeFile(ca, '');
+    const env = {
+      COUNCIL_EXECUTOR_TOKEN: token,
+      COUNCIL_NATIVE_LIB_DIR: directory,
+      COUNCIL_CLI_HOME: join(directory, 'home'),
+      COUNCIL_CA_BUNDLE: ca,
+      TMPDIR: directory,
+      PATH: '',
+    };
+    const health = async () => (await (await fetch(url + '/health')).json()).kinds.codex;
+    const execute = async () => (await fetch(url + '/execute', {
+      method: 'POST', headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ ...request, output_limit_bytes: 4096 }),
+    })).json();
+
+    stubExecutor(createExecutorServer(env));
+    expect(await health()).toBe(true);
+    expect(await execute()).toMatchObject({
+      disposition: 'completed',
+      stdout: [env.COUNCIL_CLI_HOME, join(env.COUNCIL_CLI_HOME, '.codex'), directory, directory,
+        ca, ca, ca, ca, 'unset', ''].join('\n'),
+    });
+
+    stubExecutor(createExecutorServer({ ...env, COUNCIL_CODEX_COMMAND: join(directory, 'missing') }));
+    expect(await health()).toBe(false);
+    expect(await execute()).toMatchObject({ disposition: 'execution_error' });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test('executor health records CLI outcomes and restores availability after a successful execution', async () => {

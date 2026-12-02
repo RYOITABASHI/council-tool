@@ -219,6 +219,8 @@ export default function SessionsScreen() {
 
     void load();
     return () => { focused = false; };
+    // Changing attempt reruns the focused load when the user taps Retry.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [attempt, useSamples]));
 
   function retry() {

@@ -16,6 +16,7 @@ import java.security.SecureRandom
 import org.json.JSONObject
 
 internal object CouncilHost {
+  const val CODEX_LOGIN_ACTION = "expo.modules.councilhost.CODEX_LOGIN"
   const val HOST = "127.0.0.1"
   const val PORT = 8790
   const val EXECUTOR_PORT = 8791
@@ -30,8 +31,23 @@ internal object CouncilHost {
 
   data class ExecutorStatus(val running: Boolean = false, val restartCount: Int = 0)
 
+  data class CodexLoginStatus(val state: String = "idle", val url: String? = null, val code: String? = null)
+
+  @Volatile var codexLoginStatus = CodexLoginStatus()
+
+  fun cliHome(context: Context) = File(context.noBackupFilesDir, "council-cli-home")
+
+  fun codexAuthFile(context: Context) = File(cliHome(context), ".codex/auth.json")
+
   @Volatile var status = Status()
   @Volatile var internalExecutorStatus = ExecutorStatus()
+
+  const val START_CLAUDE_LOGIN = "expo.modules.councilhost.START_CLAUDE_LOGIN"
+  data class ClaudeLoginStatus(val state: String = "idle", val url: String? = null)
+  @Volatile var claudeLogin = ClaudeLoginStatus()
+
+  fun claudeCredentialsExist(context: Context) =
+    File(cliHome(context), ".claude/.credentials.json").isFile
 
   fun isSupported(context: Context): Boolean =
     Build.VERSION.SDK_INT >= 26 &&
@@ -162,6 +178,40 @@ class CouncilHostModule : Module() {
     AsyncFunction("stop") {
       CouncilHost.setEnabled(context, false)
       context.stopService(CouncilHost.serviceIntent(context))
+    }
+
+    AsyncFunction("startCodexLogin") {
+      check(CouncilHost.isSupported(context) && CouncilHost.isEnabled(context)) {
+        "Council host is unavailable"
+      }
+      context.startForegroundService(CouncilHost.serviceIntent(context).setAction(CouncilHost.CODEX_LOGIN_ACTION))
+      Unit
+    }
+
+    AsyncFunction("getCodexLoginStatus") {
+      val status = when {
+        CouncilHost.codexAuthFile(context).isFile -> CouncilHost.CodexLoginStatus("signed_in")
+        !File(context.applicationInfo.nativeLibraryDir, "libcouncil_codex.so").canExecute() ->
+          CouncilHost.CodexLoginStatus("unavailable")
+        CouncilHost.codexLoginStatus.state == "signed_in" -> CouncilHost.CodexLoginStatus()
+        else -> CouncilHost.codexLoginStatus
+      }
+      mapOf("state" to status.state, "url" to status.url, "code" to status.code)
+    }
+
+    AsyncFunction("startClaudeLogin") {
+      check(CouncilHost.isSupported(context) && CouncilHost.isEnabled(context))
+      context.startForegroundService(CouncilHost.serviceIntent(context).setAction(CouncilHost.START_CLAUDE_LOGIN))
+      Unit
+    }
+    AsyncFunction("getClaudeLoginStatus") {
+      val status = CouncilHost.claudeLogin
+      mapOf(
+        "state" to status.state,
+        "url" to status.url,
+        "signedIn" to CouncilHost.claudeCredentialsExist(context),
+        "available" to File(context.applicationInfo.nativeLibraryDir, "libcouncil_claude.so").isFile
+      )
     }
 
     AsyncFunction("getToken") { CouncilHost.token(context) }

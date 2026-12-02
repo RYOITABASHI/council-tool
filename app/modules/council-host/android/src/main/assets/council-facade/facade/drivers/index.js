@@ -1,4 +1,6 @@
+import { createCliEnvironment } from './cli-env.js';
 import { spawn } from 'node:child_process';
+import { startClaudeProxy } from './claude.js';
 export { createMcpToolCaller } from './mcp-client.js';
 export const CLI_PRESETS = {
     codex: { command: 'codex', args: ['exec', '--skip-git-repo-check', '-'] },
@@ -102,12 +104,22 @@ export async function runCli(config, prompt) {
         throw result.error;
     return result.stdout;
 }
-export function runCliProcess(config, prompt) {
+export async function runCliProcess(config, prompt) {
     const preset = CLI_PRESETS[config.kind];
     const command = config.command ?? preset.command;
     const args = config.args ?? preset.args;
     const { timeoutMs = DEFAULT_EXECUTION_BOUNDS.timeoutMs, outputLimitBytes = DEFAULT_EXECUTION_BOUNDS.outputLimitBytes } = config;
     const deadline = performance.now() + timeoutMs;
+    const baseEnv = createCliEnvironment(config.env ?? process.env);
+    let launcher;
+    if (config.claudeLauncherEnv) {
+        try {
+            launcher = await startClaudeProxy(createCliEnvironment({ ...baseEnv, ...config.claudeLauncherEnv }), timeoutMs);
+        }
+        catch (cause) {
+            return { error: new CliExecutionError('execution_error', 'Could not start Claude proxy', { cause }), stderrTail: '' };
+        }
+    }
     return new Promise(resolve => {
         let settled = false;
         let timeoutTimer;
@@ -118,10 +130,14 @@ export function runCliProcess(config, prompt) {
             if (settled)
                 return;
             settled = true;
+            launcher?.stop();
             clearTimeout(timeoutTimer);
             clearTimeout(killTimer);
-            const stderrTail = stderr.toString('utf8');
-            resolve(typeof result === 'string' ? { stdout: result, stderrTail } : { error: result, stderrTail });
+            const tail = stderr.toString('utf8');
+            const stderrTail = launcher?.redact(tail) ?? tail;
+            resolve(typeof result === 'string'
+                ? { stdout: launcher?.redact(result) ?? result, stderrTail }
+                : { error: result, stderrTail });
         }
         function startError(cause) {
             const message = cause?.code === 'ENOENT'
@@ -131,7 +147,7 @@ export function runCliProcess(config, prompt) {
         }
         let child;
         try {
-            const env = { ...process.env };
+            const env = launcher?.env ?? baseEnv;
             delete env.COUNCIL_EXECUTOR_TOKEN;
             child = spawn(command, args, { cwd: config.cwd, env, stdio: 'pipe', detached: true });
         }
@@ -213,7 +229,8 @@ export function runCliProcess(config, prompt) {
             }
             else if (code !== 0 || signal) {
                 const reason = signal ? `signal ${signal}` : `exit code ${code}`;
-                const tail = stderr.toString('utf8').trim();
+                const output = stderr.toString('utf8').trim();
+                const tail = launcher?.redact(output) ?? output;
                 settle(new CliExecutionError('execution_error', `${command} failed with ${reason}${tail ? `: ${tail}` : ''}`));
             }
             else if (inputError) {
