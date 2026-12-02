@@ -1,3 +1,4 @@
+import { startCodexDiagnostics } from './codex-diagnostics.js';
 import { createCliEnvironment } from './cli-env.js';
 import { spawn } from 'node:child_process';
 import { startClaudeProxy, startCodexProxy } from './claude.js';
@@ -113,16 +114,26 @@ export async function runCliProcess(config, prompt) {
     const baseEnv = createCliEnvironment(config.env ?? process.env);
     let launcher;
     const launcherEnv = config.kind === 'codex' ? config.codexLauncherEnv : config.claudeLauncherEnv;
+    const diagnostics = config.kind === 'codex'
+        ? startCodexDiagnostics(baseEnv, config.cwd, !!launcherEnv)
+        : undefined;
     if (launcherEnv) {
         const startProxy = config.kind === 'codex' ? startCodexProxy : startClaudeProxy;
         try {
             launcher = await startProxy(createCliEnvironment({ ...baseEnv, ...launcherEnv }), timeoutMs);
         }
         catch (cause) {
+            diagnostics?.finish('execution_error', 'proxy_start', null, null);
             return { error: new CliExecutionError('execution_error', `Could not start ${config.kind === 'codex' ? 'Codex' : 'Claude'} proxy`, { cause }), stderrTail: '' };
         }
     }
+    if (diagnostics && launcher)
+        diagnostics.redactProxyCredentials(launcher.diagnosticRedactions);
     return new Promise(resolve => {
+        let phase = 'spawn';
+        let exitCode = null;
+        let exitSignal = null;
+        let streamsClosed = false;
         let settled = false;
         let timeoutTimer;
         let killTimer;
@@ -135,6 +146,7 @@ export async function runCliProcess(config, prompt) {
             launcher?.stop();
             clearTimeout(timeoutTimer);
             clearTimeout(killTimer);
+            diagnostics?.finish(typeof result === 'string' ? 'completed' : result.disposition, phase, exitCode, exitSignal, phase === 'spawn' || streamsClosed);
             const tail = stderr.toString('utf8');
             const stderrTail = launcher?.redact(tail) ?? tail;
             resolve(typeof result === 'string'
@@ -198,8 +210,12 @@ export async function runCliProcess(config, prompt) {
         const stdout = [];
         let stdoutBytes = 0;
         let inputError;
+        child.once('spawn', () => { phase = 'exec'; });
         child.stdout.on('data', (chunk) => {
-            if (settled || termination)
+            if (settled)
+                return;
+            diagnostics?.append('stdout', chunk);
+            if (termination)
                 return;
             stdoutBytes += chunk.length;
             if (stdoutBytes > outputLimitBytes) {
@@ -210,6 +226,8 @@ export async function runCliProcess(config, prompt) {
             }
         });
         child.stderr.on('data', (chunk) => {
+            if (!settled)
+                diagnostics?.append('stderr', chunk);
             const tail = chunk.subarray(-CLI_STDERR_TAIL_BYTES);
             const previousBytes = CLI_STDERR_TAIL_BYTES - tail.length;
             stderr = Buffer.concat([stderr.subarray(Math.max(0, stderr.length - previousBytes)), tail]);
@@ -222,6 +240,9 @@ export async function runCliProcess(config, prompt) {
         child.once('close', (code, signal) => {
             if (settled)
                 return;
+            streamsClosed = true;
+            exitCode = code;
+            exitSignal = signal;
             if (!termination && performance.now() >= deadline)
                 terminateForTimeout();
             if (termination) {
