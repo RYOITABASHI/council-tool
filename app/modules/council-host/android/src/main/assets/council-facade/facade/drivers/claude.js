@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { accessSync, constants, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { createCliEnvironment } from './cli-env.js';
 export function bundledClaude(env) {
     const dir = env.COUNCIL_NATIVE_LIB_DIR;
     if (!dir)
@@ -21,9 +22,17 @@ export function bundledClaude(env) {
     }
 }
 export async function startClaudeProxy(parent, timeoutMs = 5000) {
-    const script = parent.COUNCIL_CLAUDE_PROXY_SCRIPT;
+    return startLoginProxy(parent, 'Claude', parent.COUNCIL_CLAUDE_PROXY_SCRIPT, timeoutMs);
+}
+export async function startCodexProxy(parent, timeoutMs = 5000) {
+    const launcher = await startLoginProxy(createCliEnvironment(parent), 'Codex', parent.COUNCIL_CODEX_PROXY_SCRIPT, timeoutMs);
+    if (parent.LD_LIBRARY_PATH !== undefined)
+        launcher.env.LD_LIBRARY_PATH = parent.LD_LIBRARY_PATH;
+    return launcher;
+}
+async function startLoginProxy(parent, name, script, timeoutMs) {
     if (!script)
-        throw new Error('Claude proxy script is missing');
+        throw new Error(`${name} proxy script is missing`);
     const secret = randomBytes(32).toString('hex');
     const proxyEnv = { ...parent, COUNCIL_PROXY_SECRET: secret };
     delete proxyEnv.COUNCIL_EXECUTOR_TOKEN;
@@ -38,7 +47,7 @@ export async function startClaudeProxy(parent, timeoutMs = 5000) {
     let timer;
     try {
         port = await new Promise((resolve, reject) => {
-            const fail = () => reject(new Error('Claude proxy failed to start'));
+            const fail = () => reject(new Error(`${name} proxy failed to start`));
             timer = setTimeout(fail, Math.min(timeoutMs, 5000));
             child.once('error', fail);
             child.once('exit', fail);
@@ -67,7 +76,7 @@ export async function startClaudeProxy(parent, timeoutMs = 5000) {
         '__COUNCIL_CLAUDE_AGENT_RUN', 'SHELLY_CLAUDE_SETTINGS_JSON', 'SHELLY_CLAUDE_AUTH',
         'SHELLY_CLAUDE_AGENT_DIR', '__SHELLY_CLAUDE_AGENT_RUN', 'COUNCIL_EXECUTOR_TOKEN',
         'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_CODE_OAUTH_SCOPES', 'CLAUDE_CONFIG_DIR', 'XDG_CONFIG_HOME', 'LD_LIBRARY_PATH',
-        'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy',
+        'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy', 'COUNCIL_PROXY_SECRET',
     ])
         delete env[key];
     const proxy = `http://council:${secret}@127.0.0.1:${port}`;

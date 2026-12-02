@@ -33,6 +33,7 @@ interface CouncilHostModule {
   startCodexLogin?(): Promise<void>;
   getCodexLoginStatus?(): Promise<CodexLoginStatus>;
   startClaudeLogin?(): Promise<void>;
+  submitClaudeLoginCode?(code: string): Promise<void>;
   getClaudeLoginStatus?(): Promise<ClaudeLoginStatus>;
   getStatus(): Promise<HostStatus>;
   start(): Promise<void>;

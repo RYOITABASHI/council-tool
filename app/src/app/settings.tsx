@@ -1,11 +1,11 @@
-import { openURL } from 'expo-linking';
 import { router } from 'expo-router';
 import { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Switch,
   Text, TextInput, View,
 } from 'react-native';
-import { councilHost, type ClaudeLoginStatus, type InternalExecutorStatus } from '../../modules/council-host';
+import { councilHost, type InternalExecutorStatus } from '../../modules/council-host';
+import { ClaudeLoginCard } from '../components/ClaudeLoginCard';
 import { CodexLoginCard } from '../components/CodexLoginCard';
 import { useTheme } from '../components/styles';
 import { AGENT_PRESETS, displayStyles, loadSavedSettings, loadSettings, saveSettings } from '../storage';
@@ -18,53 +18,6 @@ export default function SettingsScreen() {
   const [settings, setSettings] = useState<Settings>();
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState('');
-  const [claudeLogin, setClaudeLogin] = useState<ClaudeLoginStatus>();
-  const [claudeBusy, setClaudeBusy] = useState(false);
-  const [claudeFeedback, setClaudeFeedback] = useState('');
-  useEffect(() => {
-    if (!councilHost?.getClaudeLoginStatus) return;
-    let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
-      try {
-        const status = await councilHost?.getClaudeLoginStatus?.();
-        if (active) setClaudeLogin(status);
-      } catch {
-        if (active) setClaudeLogin(undefined);
-      }
-      if (active) timer = setTimeout(poll, 1000);
-    }
-    void poll();
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, []);
-
-  async function startClaudeLogin() {
-    setClaudeBusy(true);
-    setClaudeFeedback('');
-    try {
-      await councilHost?.startClaudeLogin?.();
-      setClaudeLogin(previous => previous && { ...previous, state: 'starting', url: null });
-    } catch {
-      setClaudeFeedback('Claude サインインを開始できませんでした');
-    } finally {
-      setClaudeBusy(false);
-    }
-  }
-
-  async function openClaudeLogin() {
-    const url = claudeLogin?.url;
-    if (!url) return;
-    setClaudeFeedback('');
-    try {
-      await openURL(url);
-    } catch {
-      setClaudeFeedback('ブラウザを開けませんでした');
-    }
-  }
-
   const [executorConnected, setExecutorConnected] = useState<boolean>();
   const [executorBusy, setExecutorBusy] = useState(false);
   const [executorFeedback, setExecutorFeedback] = useState('');
@@ -242,32 +195,7 @@ export default function SettingsScreen() {
         )}
 
         <CodexLoginCard />
-        {claudeLogin?.available && councilHost?.startClaudeLogin && (
-          <View style={ui.card}>
-            <Text accessibilityRole="header" style={ui.title}>Claude サインイン</Text>
-            <Text accessibilityLiveRegion="polite" style={ui.muted}>
-              {claudeLogin.state === 'starting' ? '認証を準備中' :
-                claudeLogin.state === 'waiting' ? 'ブラウザでの承認を待っています' :
-                claudeLogin.state === 'error' ? 'サインインに失敗しました' :
-                claudeLogin.signedIn ? 'サインイン済み' : '未サインイン'}
-            </Text>
-            {claudeLogin.url ? (
-              <Pressable accessibilityRole="button" style={ui.button}
-                onPress={() => void openClaudeLogin()}>
-                <Text style={[ui.label, ui.buttonText]}>ブラウザで承認する</Text>
-              </Pressable>
-            ) : (
-              <Pressable accessibilityRole="button" disabled={claudeBusy || claudeLogin.state === 'starting'}
-                style={[ui.button, (claudeBusy || claudeLogin.state === 'starting') && ui.disabled]}
-                onPress={() => void startClaudeLogin()}>
-                <Text style={[ui.label, ui.buttonText]}>
-                  {claudeLogin.signedIn ? 'サインインし直す' : 'サインインを開始'}
-                </Text>
-              </Pressable>
-            )}
-            {!!claudeFeedback && <Text accessibilityLiveRegion="polite" style={ui.muted}>{claudeFeedback}</Text>}
-          </View>
-        )}
+        <ClaudeLoginCard />
 
         <View style={ui.card}>
           <Text accessibilityRole="header" style={ui.title}>呼び出すエージェント</Text>

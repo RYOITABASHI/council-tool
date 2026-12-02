@@ -43,6 +43,8 @@ internal object CouncilHost {
   @Volatile var internalExecutorStatus = ExecutorStatus()
 
   const val START_CLAUDE_LOGIN = "expo.modules.councilhost.START_CLAUDE_LOGIN"
+  const val SUBMIT_CLAUDE_LOGIN_CODE = "expo.modules.councilhost.SUBMIT_CLAUDE_LOGIN_CODE"
+  const val CLAUDE_LOGIN_CODE_EXTRA = "claudeLoginCode"
   data class ClaudeLoginStatus(val state: String = "idle", val url: String? = null)
   @Volatile var claudeLogin = ClaudeLoginStatus()
 
@@ -202,6 +204,14 @@ class CouncilHostModule : Module() {
     AsyncFunction("startClaudeLogin") {
       check(CouncilHost.isSupported(context) && CouncilHost.isEnabled(context))
       context.startForegroundService(CouncilHost.serviceIntent(context).setAction(CouncilHost.START_CLAUDE_LOGIN))
+      Unit
+    }
+    AsyncFunction("submitClaudeLoginCode") { code: String ->
+      check(CouncilHost.isSupported(context) && CouncilHost.isEnabled(context))
+      context.startForegroundService(
+        CouncilHost.serviceIntent(context).setAction(CouncilHost.SUBMIT_CLAUDE_LOGIN_CODE)
+          .putExtra(CouncilHost.CLAUDE_LOGIN_CODE_EXTRA, code)
+      )
       Unit
     }
     AsyncFunction("getClaudeLoginStatus") {

@@ -63,6 +63,11 @@ class CouncilHostService : Service() {
     }
     if (intent?.action == CouncilHost.CODEX_LOGIN_ACTION) startCodexLogin()
     if (intent?.action == CouncilHost.START_CLAUDE_LOGIN) startClaudeLogin()
+    if (intent?.action == CouncilHost.SUBMIT_CLAUDE_LOGIN_CODE) {
+      val code = intent.getStringExtra(CouncilHost.CLAUDE_LOGIN_CODE_EXTRA)
+      intent.removeExtra(CouncilHost.CLAUDE_LOGIN_CODE_EXTRA)
+      if (code != null) submitClaudeLoginCode(code)
+    }
     return START_STICKY
   }
 
@@ -97,7 +102,7 @@ class CouncilHostService : Service() {
   @Synchronized
   private fun cancelCodexLogin() {
     loginWorker?.interrupt()
-    loginProcess?.destroyForcibly()
+    loginProcess?.destroy()
     loginWorker = null
     loginProcess = null
     CouncilHost.codexLoginStatus = CouncilHost.CodexLoginStatus()
@@ -110,31 +115,19 @@ class CouncilHostService : Service() {
     try {
       val home = CouncilHost.cliHome(this)
       check(home.mkdirs() || home.isDirectory)
-      val binary = File(applicationInfo.nativeLibraryDir, "libcouncil_codex.so")
-      val builder = ProcessBuilder(
-        binary.absolutePath, "-c", "cli_auth_credentials_store=\"file\"", "login", "--device-auth"
-      ).directory(home).redirectErrorStream(true)
+      val root = awaitFacadeRoot()
+      val builder = nodeBuilder(root, File(root, "linker"), "codex-login.mjs", home, home)
       builder.environment().apply {
-        put("PATH", "/system/bin")
-        put("TMPDIR", cacheDir.absolutePath)
-        put("LD_LIBRARY_PATH", File(filesDir, "council-facade/linker").absolutePath)
         putAll(cliEnvironment())
-        put("HOME", home.absolutePath)
-        put("CODEX_HOME", File(home, ".codex").absolutePath)
+        configureClaudeEnvironment(this, root)
         remove("COUNCIL_EXECUTOR_TOKEN")
-        caBundle?.let { bundle ->
-          for (key in listOf("SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE")) {
-            put(key, bundle.absolutePath)
-          }
-          put("SSL_CERT_DIR", checkNotNull(bundle.parent))
-        }
       }
       val process = synchronized(this) {
         if (loginWorker !== owner) return
         builder.start().also { loginProcess = it }
       }
       child = process
-      process.outputStream.close()
+      // Keep stdin open while Node is supervising the CLI. EOF cancels the login.
       Thread({
         try {
           readLoginPrompt(process, owner)
@@ -145,6 +138,7 @@ class CouncilHostService : Service() {
 
       result = when {
         !process.waitFor(10, TimeUnit.MINUTES) -> CouncilHost.CodexLoginStatus("timed_out")
+        process.exitValue() == 124 -> CouncilHost.CodexLoginStatus("timed_out")
         process.exitValue() == 0 && CouncilHost.codexAuthFile(this).isFile ->
           CouncilHost.CodexLoginStatus("signed_in")
         else -> CouncilHost.CodexLoginStatus("failed")
@@ -154,7 +148,7 @@ class CouncilHostService : Service() {
     } catch (_: Exception) {
       // The CLI output is deliberately kept out of application logs.
     } finally {
-      child?.destroyForcibly()
+      child?.destroy()
       synchronized(this) {
         if (loginWorker === owner) {
           loginWorker = null
@@ -515,7 +509,9 @@ class CouncilHostService : Service() {
       val bundle = File(filesDir, "council-ca/ca-certificates.crt")
       if (bundle.isFile) env["COUNCIL_CA_BUNDLE"] = bundle.absolutePath
     }
-    env["COUNCIL_CLAUDE_PROXY_SCRIPT"] = File(root, "claude-proxy.mjs").absolutePath
+    val proxyScript = File(root, "claude-proxy.mjs").absolutePath
+    env["COUNCIL_CLAUDE_PROXY_SCRIPT"] = proxyScript
+    env["COUNCIL_CODEX_PROXY_SCRIPT"] = proxyScript
   }
 
   private fun startClaudeLogin() = synchronized(this) {
@@ -524,15 +520,32 @@ class CouncilHostService : Service() {
     claudeLoginWorker = Thread({ runClaudeLogin() }, "CouncilClaudeLogin").also { it.start() }
   }
 
+  private fun awaitFacadeRoot(): File {
+    for (attempt in 1..50) {
+      facadeRoot?.let { return it }
+      Thread.sleep(100)
+    }
+    return checkNotNull(facadeRoot)
+  }
+
+  @Synchronized
+  private fun submitClaudeLoginCode(code: String) {
+    val process = claudeLoginProcess ?: return
+    if (CouncilHost.claudeLogin.state != "waiting" || code.isBlank() ||
+      code.any { it == '\r' || it == '\n' }) return
+    try {
+      process.outputStream.write((code + "\n").toByteArray(Charsets.UTF_8))
+      process.outputStream.flush()
+    } catch (_: IOException) {
+      // The login may have ended while the submission was in flight.
+    }
+  }
+
   private fun runClaudeLogin() {
     var child: Process? = null
     var outcome = "error"
     try {
-      for (attempt in 1..50) {
-        if (facadeRoot != null) break
-        Thread.sleep(100)
-      }
-      val root = checkNotNull(facadeRoot)
+      val root = awaitFacadeRoot()
       val home = CouncilHost.cliHome(this).apply { mkdirs() }
       val builder = nodeBuilder(root, File(root, "linker"), "claude-login.mjs", home, home)
       builder.redirectErrorStream(false).redirectError(File("/dev/null"))
