@@ -1,5 +1,11 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+function chmodBestEffort(path, mode) {
+    try {
+        chmodSync(path, mode);
+    }
+    catch { /* Best effort. */ }
+}
 export function startCodexDiagnostics(env, cwd, proxy) {
     const home = env.CODEX_HOME;
     // Android passes its private CLI home to the executor. Enable capture only
@@ -18,6 +24,7 @@ export function startCodexDiagnostics(env, cwd, proxy) {
     try {
         workingDirectory = resolve(cwd ?? '.');
         directory = mkdtempSync(join(root, 'run-'));
+        chmodBestEffort(directory, 0o755);
         for (const stream of streams)
             writeFileSync(join(directory, stream + '.log'), '', { mode: 0o600 });
     }
@@ -77,13 +84,17 @@ export function startCodexDiagnostics(env, cwd, proxy) {
                     rmSync(traceDirectory, { recursive: true, force: true });
                     return;
                 }
-                for (const stream of streams)
+                for (const stream of streams) {
                     append(stream, Buffer.alloc(0), true);
-                writeFileSync(join(traceDirectory, 'status.json'), JSON.stringify({
+                    chmodBestEffort(join(traceDirectory, stream + '.log'), 0o644);
+                }
+                const statusPath = join(traceDirectory, 'status.json');
+                writeFileSync(statusPath, JSON.stringify({
                     at: new Date().toISOString(), disposition, phase, exitCode, signal, cwd: workingDirectory, proxy,
                     authFilePresent, configFilePresent, caFilePresent,
                     incomplete: incomplete || !streamsClosed,
                 }, null, 2) + '\n', { mode: 0o600 });
+                chmodBestEffort(statusPath, 0o644);
                 if (incomplete || !streamsClosed)
                     console.warn('Codex diagnostic stream capture is incomplete');
             }
