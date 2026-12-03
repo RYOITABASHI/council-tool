@@ -6,6 +6,10 @@ plugins {
 group = 'expo.modules.councilhost'
 version = '1.0.0'
 
+dependencies {
+  testImplementation 'junit:junit:4.13.2'
+}
+
 def appScripts = projectDir.toPath().resolve('../../../scripts').normalize().toFile()
 // A plain File, not a Provider: the Android SourceSet API rejects Provider
 // instances, and the task dependency is carried explicitly by preBuild below.
