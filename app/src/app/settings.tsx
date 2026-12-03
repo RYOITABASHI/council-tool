@@ -143,6 +143,9 @@ export default function SettingsScreen() {
   return (
     <KeyboardAvoidingView style={styles.screen} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.content}>
+        <View style={[ui.card, styles.identityHeader]}>
+          <Text accessibilityRole="header" style={[ui.title, styles.identityTitle]}>首脳会議</Text>
+        </View>
         <View style={ui.card}>
           <Text accessibilityRole="header" style={ui.title}>接続</Text>
           <Text style={ui.label}>ファサードURL</Text>
@@ -266,6 +269,8 @@ const styles = StyleSheet.create({
   screen: { flex: 1 },
   loading: { padding: 20 },
   content: { width: '100%', maxWidth: 560, alignSelf: 'center', padding: 12, gap: 12 },
+  identityHeader: { backgroundColor: '#145544', paddingHorizontal: 16 },
+  identityTitle: { color: '#FFFFFF', fontSize: 24, lineHeight: 36 },
   agent: { flexDirection: 'row', gap: 10, alignItems: 'center', paddingVertical: 6, minHeight: 44 },
   switchRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 48 },
   agentDetails: { flex: 1 },
