@@ -3,10 +3,16 @@ import { StatusBar } from 'expo-status-bar';
 import { useEffect } from 'react';
 import { initializeInternalHost } from '../../modules/council-host';
 import { useThemeColors } from '../components/styles';
+import { navigationGate } from '../navigationGate';
 
 export default function RootLayout() {
   const colors = useThemeColors();
   useEffect(() => { void initializeInternalHost(); }, []);
+  useEffect(() => {
+    // Expo Router binds its imperative router in a layout effect.
+    navigationGate.setReady(true);
+    return () => navigationGate.setReady(false);
+  }, []);
   return (
     <>
       <StatusBar style="auto" />

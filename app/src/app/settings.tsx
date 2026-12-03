@@ -10,6 +10,7 @@ import { CodexLoginCard } from '../components/CodexLoginCard';
 import { useTheme } from '../components/styles';
 import { AGENT_PRESETS, displayStyles, loadSavedSettings, loadSettings, saveSettings } from '../storage';
 import type { Settings } from '../storage';
+import { navigationGate } from '../navigationGate';
 
 const saveError = '設定を保存できませんでした。もう一度お試しください';
 
@@ -96,7 +97,7 @@ export default function SettingsScreen() {
       edit(patch);
       if (open) {
         const source = (await loadSettings()).facadeUrl ? 'facade' : 'fixture';
-        router.push({ pathname: '/meeting', params: { source, meetingId } });
+        navigationGate.run(() => router.push({ pathname: '/meeting', params: { source, meetingId } }));
       } else {
         setFeedback('保存しました');
         feedbackTimer.current = setTimeout(() => setFeedback(''), 2200);
