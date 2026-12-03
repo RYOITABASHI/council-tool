@@ -82,6 +82,8 @@ export default function SettingsScreen() {
 
   const connection = { facadeUrl: settings.facadeUrl.trim(), token: settings.token.trim() };
   const meetingId = settings.meetingId.trim();
+  const internalExecutorEnabled = internalExecutorStatus?.enabled ?? false;
+  const internalExecutorDisabled = internalExecutorBusy || !internalExecutorStatus;
 
   async function saveConnection(open: boolean) {
     if (busy) return;
@@ -176,13 +178,18 @@ export default function SettingsScreen() {
         {councilHost?.getInternalExecutorStatus && councilHost.setInternalExecutorEnabled && (
           <View style={ui.card}>
             <Text accessibilityRole="header" style={ui.title}>内蔵実行器</Text>
-            <View style={styles.switchRow}>
+            <Pressable
+              accessibilityLabel="内蔵実行器を有効にする"
+              accessibilityRole="switch"
+              accessibilityState={{ checked: internalExecutorEnabled, disabled: internalExecutorDisabled }}
+              disabled={internalExecutorDisabled}
+              onPress={() => void updateInternalExecutor(!internalExecutorEnabled)}
+              style={[styles.switchRow, internalExecutorDisabled && ui.disabled]}>
               <Text style={ui.label}>内蔵実行器を有効にする</Text>
-              <Switch accessibilityLabel="内蔵実行器を有効にする"
-                value={internalExecutorStatus?.enabled ?? false}
-                disabled={internalExecutorBusy || !internalExecutorStatus}
-                onValueChange={enabled => void updateInternalExecutor(enabled)} />
-            </View>
+              <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+                <Switch value={internalExecutorEnabled} />
+              </View>
+            </Pressable>
             <Text style={ui.muted}>
               {internalExecutorStatus
                 ? `${internalExecutorStatus.running ? '稼働中' : '停止中'}・再起動 ${internalExecutorStatus.restartCount} 回`
@@ -259,7 +266,7 @@ const styles = StyleSheet.create({
   loading: { padding: 20 },
   content: { width: '100%', maxWidth: 560, alignSelf: 'center', padding: 12, gap: 12 },
   agent: { flexDirection: 'row', gap: 10, alignItems: 'center', paddingVertical: 6, minHeight: 44 },
-  switchRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  switchRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 48 },
   agentDetails: { flex: 1 },
   check: {
     width: 24, height: 24, borderRadius: 12, borderWidth: 1,
