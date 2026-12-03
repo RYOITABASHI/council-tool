@@ -15,6 +15,7 @@ import { pairIfUnconfigured } from '../pairing';
 import { getMeetingSeenTimes, loadSettings } from '../storage';
 import { isPacketKind } from '../types';
 import type { MeetingData, MeetingState, MeetingSummary } from '../types';
+import { navigationGate } from '../navigationGate';
 
 type Group = 'awaiting' | 'active' | 'done';
 const groupTitles: Record<Group, string> = { awaiting: '承認待ち', active: '進行中', done: '完了' };
@@ -102,9 +103,9 @@ function SessionRow({ meeting, source, preview, roster, seenAt, unreadCount }: {
 
   return (
     <Pressable accessibilityRole="button" accessibilityHint={newCount ? `新着${newCount}件` : undefined}
-      onPress={() => router.push({
+      onPress={() => navigationGate.run(() => router.push({
         pathname: '/meeting', params: { source, meetingId: meeting.meeting_id, updatedAt },
-      })}
+      }))}
       style={({ pressed }) => [styles.row, {
         backgroundColor: pressed ? colors.pressed : colors.listSurface, borderBottomColor: colors.border,
       }]}>
@@ -229,8 +230,8 @@ export default function SessionsScreen() {
 
   const header = (
     <ChatHeader title="セッション" large backgroundColor={colors.listSurface}>
-      <HeaderIcon glyph="＋" label="新規セッション" onPress={() => router.push('/compose')} />
-      <HeaderIcon glyph="⚙" label="設定" onPress={() => router.push('/settings')} />
+      <HeaderIcon glyph="＋" label="新規セッション" onPress={() => navigationGate.run(() => router.push('/compose'))} />
+      <HeaderIcon glyph="⚙" label="設定" onPress={() => navigationGate.run(() => router.push('/settings'))} />
     </ChatHeader>
   );
 

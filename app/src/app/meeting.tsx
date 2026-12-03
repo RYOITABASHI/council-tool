@@ -25,6 +25,7 @@ import { loadSettings, markMeetingSeen, saveSettings } from '../storage';
 import type { DisplayStyle } from '../storage';
 import { isPacketKind } from '../types';
 import type { ApproveDecision, GetPacketsResponse, MeetingData, PacketEntry, Round, RoundState, RunnerState } from '../types';
+import { navigationGate } from '../navigationGate';
 
 const approvalLabels: Record<ApproveDecision, string> = { approve: '承認する', reject: '却下する' };
 const styleNames: Record<DisplayStyle, string> = { line: 'ライン', slack: 'スレッド' };
@@ -686,7 +687,9 @@ function MeetingView({ fixture, meetingId, updatedAt }: { fixture: boolean; meet
         style: 'destructive',
         onPress: () => void write(async ({ facadeUrl, token, id }) => {
           await deleteMeeting(facadeUrl, token, id);
-          if (active.current) router.dismissTo('/');
+          navigationGate.run(() => {
+            if (active.current) router.dismissTo('/');
+          });
         }, false),
       },
     ], { cancelable: true });
@@ -780,8 +783,10 @@ function MeetingView({ fixture, meetingId, updatedAt }: { fixture: boolean; meet
   }
 
   function goBack() {
-    if (router.canGoBack()) router.back();
-    else router.replace('/');
+    navigationGate.run(() => {
+      if (router.canGoBack()) router.back();
+      else router.replace('/');
+    });
   }
 
   const nextStyle = displayStyle === 'line' ? 'slack' : 'line';
@@ -795,7 +800,7 @@ function MeetingView({ fixture, meetingId, updatedAt }: { fixture: boolean; meet
   function openPacket(packetId: string) {
     const id = connection?.id ?? meetingId;
     if (!id) return;
-    router.push({ pathname: '/packet', params: { meetingId: id, packetId, source: fixture ? 'fixture' : 'facade' } });
+    navigationGate.run(() => router.push({ pathname: '/packet', params: { meetingId: id, packetId, source: fixture ? 'fixture' : 'facade' } }));
   }
   const errorStyle = [ui.body, styles.error, { color: colors.red }];
   const writeFeedback = writeError && <Text accessibilityLiveRegion="polite" style={errorStyle}>{writeError}</Text>;

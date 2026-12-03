@@ -9,6 +9,7 @@ import { useTheme } from '../components/styles';
 import { AGENT_PRESETS, loadSettings } from '../storage';
 import type { Settings } from '../storage';
 import type { CliSeatKinds, SeatKind } from '../types';
+import { navigationGate } from '../navigationGate';
 
 const presets = AGENT_PRESETS.map(preset => ({
   ...preset,
@@ -80,7 +81,7 @@ export default function ComposeScreen() {
       <View style={styles.content}>
         <View style={ui.card}>
           <Text style={ui.body}>セッションを作成するにはサーバー接続が必要です</Text>
-          <Pressable accessibilityRole="button" style={[ui.button, ui.primary]} onPress={() => router.push('/settings')}>
+          <Pressable accessibilityRole="button" style={[ui.button, ui.primary]} onPress={() => navigationGate.run(() => router.push('/settings'))}>
             <Text style={[ui.primaryText, ui.buttonText]}>設定を開く</Text>
           </Pressable>
         </View>
@@ -111,7 +112,9 @@ export default function ComposeScreen() {
         setCreatedId(meetingId);
       }
       await startMeeting(facadeUrl, token, meetingId);
-      if (focused.current) router.replace({ pathname: '/meeting', params: { source: 'facade', meetingId } });
+      navigationGate.run(() => {
+        if (focused.current) router.replace({ pathname: '/meeting', params: { source: 'facade', meetingId } });
+      });
     } catch (cause) {
       setError(describeFacadeError(cause));
     } finally {
@@ -172,7 +175,7 @@ export default function ComposeScreen() {
         {!!error && <Text accessibilityLiveRegion="polite" style={[ui.body, { color: colors.red }]}>{error}</Text>}
         {error && createdId !== undefined && (
           <Pressable accessibilityRole="button" style={ui.button} onPress={() =>
-            router.push({ pathname: '/meeting', params: { source: 'facade', meetingId: createdId } })}>
+            navigationGate.run(() => router.push({ pathname: '/meeting', params: { source: 'facade', meetingId: createdId } }))}>
             <Text style={[ui.label, ui.buttonText]}>作成した会議を開く</Text>
           </Pressable>
         )}
