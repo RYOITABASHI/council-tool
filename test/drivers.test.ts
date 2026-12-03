@@ -1,8 +1,13 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { CliExecutionError, runCli, runCliSeat, type CliSeatConfig, type ToolCaller } from '../src/drivers/index.js';
+
+vi.mock('node:fs', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  return { ...fs, chmodSync: vi.fn(fs.chmodSync) };
+});
 
 const hanging = 'setInterval(() => {}, 1000)';
 function node(script: string, bounds: Partial<CliSeatConfig> = {}, args: string[] = []) {
@@ -98,6 +103,10 @@ test('retains both complete streams for concurrent Codex failures when diagnosti
     }
     const traces = readdirSync(dir).map(name => {
       const trace = join(dir, name);
+      expect(statSync(trace).mode & 0o777).toBe(0o755);
+      for (const file of ['stdout.log', 'stderr.log', 'status.json']) {
+        expect(statSync(join(trace, file)).mode & 0o777).toBe(0o644);
+      }
       expect(JSON.parse(readFileSync(join(trace, 'status.json'), 'utf8'))).toMatchObject({
         disposition: 'execution_error', exitCode: 3, proxy: false, cwd: process.cwd(),
       });
@@ -116,6 +125,28 @@ test('a diagnostics directory error preserves the CLI failure', async () => {
       env: { COUNCIL_CODEX_DIAGNOSTICS_DIR: join(dir, 'missing') },
     })).rejects.toMatchObject({ disposition: 'execution_error', message: expect.stringContaining('original error') });
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('chmod failures preserve the CLI failure and its capture', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'council-codex-diagnostics-'));
+  const chmod = vi.mocked(chmodSync);
+  chmod.mockClear();
+  chmod.mockImplementation(() => { throw new Error('simulated chmod failure'); });
+  try {
+    await expect(node("require('node:fs').writeSync(2, 'original error'); process.exit(3)", {
+      env: { COUNCIL_CODEX_DIAGNOSTICS_DIR: dir },
+    })).rejects.toMatchObject({
+      disposition: 'execution_error', message: `${process.execPath} failed with exit code 3: original error`,
+    });
+    const [name] = readdirSync(dir);
+    const trace = join(dir, name);
+    expect(readdirSync(trace).sort()).toEqual(['status.json', 'stderr.log', 'stdout.log']);
+    expect(readFileSync(join(trace, 'stderr.log'), 'utf8')).toBe('original error');
+    expect(chmod).toHaveBeenCalledTimes(4);
+  } finally {
+    chmod.mockRestore();
     rmSync(dir, { recursive: true, force: true });
   }
 });
