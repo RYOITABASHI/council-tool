@@ -589,13 +589,14 @@ class CouncilHostService : Service() {
   private fun launchFacade(root: File, linkerDir: File, ready: File, internalToken: String?): Process {
     val home = File(filesDir, "council-home").apply { mkdirs() }
     val builder = nodeBuilder(root, linkerDir, "start.mjs", home, home)
+    val facadeToken = CouncilHost.token(this)
     builder.environment().apply {
       put("COUNCIL_HOME", home.absolutePath)
       put("COUNCIL_PRINCIPAL", "host:operator")
       put("COUNCIL_HUMAN_PRINCIPALS", "host:operator")
       put("COUNCIL_HTTP_HOST", CouncilHost.HOST)
       put("COUNCIL_HTTP_PORT", CouncilHost.PORT.toString())
-      put("COUNCIL_HTTP_TOKEN", CouncilHost.token(this@CouncilHostService))
+      put("COUNCIL_HTTP_TOKEN", facadeToken)
       (internalToken ?: CouncilHost.executorToken(this@CouncilHostService))?.let { token ->
         put("COUNCIL_EXECUTOR_URL", CouncilHost.EXECUTOR_URL)
         put("COUNCIL_EXECUTOR_TOKEN", token)
@@ -603,7 +604,9 @@ class CouncilHostService : Service() {
       }
       put("COUNCIL_READY_FILE", ready.absolutePath)
     }
-    return builder.start()
+    return builder.start().also {
+      publishFacadeToken(facadeToken) { getExternalFilesDir(null) }
+    }
   }
 
   private fun nodeBuilder(root: File, linkerDir: File, entry: String, cwd: File, envHome: File): ProcessBuilder {
