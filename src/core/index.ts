@@ -7,10 +7,12 @@ import { compare, instant, systemClock } from './clock.js';
 import type { Clock, ClockSample, Instant } from './clock.js';
 import {
   absence, anySeat, append, audit, bound, checkOverride, currentRound, findPacket, findRound, findRow,
-  findSeat, freeze, ok, open, pending, receptionDetail, sameSeatBinding, startRound, stateError,
+  findSeat, freeze, ok, open, pending, receptionDetail, sameSeatBinding, startRound, stateError, terminal,
 } from './meeting.js';
 import { answer } from './model.js';
 import type { Delivery, Meeting, NoteAttribution, Operation, Operations, Principal, Setup } from './model.js';
+import { getShareCard } from './share-card.js';
+import type { PersonaNames } from './share-card.js';
 import { eligibleForSynthesis, resolveMaterial, synthesis } from './synthesis.js';
 import type { CouncilError, Round, RoundState, StoredSeatConfig } from './types.js';
 import { seatClass } from './types.js';
@@ -20,6 +22,7 @@ import type { InputReceipt } from './views.js';
 
 export type { Clock, ClockSample, Deadline } from './clock.js';
 export type { ChairConfig, Operation, Operations, Principal, RoundSettings } from './model.js';
+export type { ShareCard } from './share-card.js';
 export type * from './types.js';
 
 export interface CoreOptions {
@@ -28,6 +31,7 @@ export interface CoreOptions {
   clock?: Clock;
   /** Trusted host directory for principals whose identity type is known in advance. */
   isHuman?: (principal: string) => boolean;
+  personas?: PersonaNames;
 }
 
 interface Call {
@@ -76,7 +80,6 @@ function used(m: Meeting, seat: StoredSeatConfig): number {
     (answer(p) || p.packet.header.kind === 'flash')).length;
 }
 
-const terminal = (m: Meeting) => m.state === 'APPROVED' || m.state === 'REJECTED';
 const closedSeat = (state: string | undefined) => state === 'absent' || state === 'waived';
 const result = (packet: { header: { packet_id: string; packet_sha: string } }) =>
   ({ ...ok, packet_id: packet.header.packet_id, packet_sha: packet.header.packet_sha });
@@ -159,6 +162,7 @@ export class Core {
   private readonly presence = new StorePresence();
   private fileBackend: FileStore | undefined;
   private readonly isHuman: CoreOptions['isHuman'];
+  private readonly personas: CoreOptions['personas'];
   private readonly knownHumans = new Set<string>();
   private tail: Promise<unknown> = Promise.resolve();
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -176,6 +180,7 @@ export class Core {
       this.store = new FileStore(options.home, { epoch });
     }
     this.isHuman = options.isHuman;
+    this.personas = options.personas;
     this.clockEpoch = epoch;
     const store = this.store;
     this.clock = {
@@ -639,6 +644,12 @@ export class Core {
   get_state = (p: Principal, a: unknown) =>
     this.run('get_state', p, a, (m, _, c) => getState(m, c.principal, c.human), true);
 
+  get_share_card = (p: Principal, a: unknown) =>
+    this.run('get_share_card', p, a, (m, _, c) => {
+      if (!c.human && m.convener !== c.principal && m.setup.chair.principal !== c.principal) fail('unauthorized');
+      return getShareCard(m, this.personas);
+    }, 'snapshot');
+
   snapshotState(p: Principal, a: unknown) {
     return this.run('get_state', p, a, (m, _, c) => getState(m, c.principal, c.human), 'snapshot');
   }
@@ -760,7 +771,7 @@ export class Core {
 
 const operationNames = {
   create_meeting: true, update_setup: true, open_round: true, submit_answer: true, transcribe_web_seat: true,
-  submit_flash: true, submit_attest: true, get_state: true, get_packets: true, waive_seat: true,
+  submit_flash: true, submit_attest: true, get_state: true, get_share_card: true, get_packets: true, waive_seat: true,
   declare_absent: true, chair_gate: true, synthesize: true, approve: true, get_quota: true, post_message: true,
   confirm_share: true,
 } satisfies Record<Operation, true>;

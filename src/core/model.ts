@@ -130,6 +130,7 @@ export interface Operations {
   submit_attest: { meeting_id: string; target_packet_id: string; method: 'verbatim_confirm';
     result: 'confirmed' | 'mismatch'; evidence: { method: 'verbatim_confirm'; target_packet_id: string; confirmer: string } };
   get_state: { meeting_id: string };
+  get_share_card: { meeting_id: string };
   get_packets: { meeting_id: string; caller_seat_id: string; round?: Round; view?: 'input' | 'oversight';
     ack_packet_ids?: string[]; delivery_epoch?: number };
   declare_absent: Located;

@@ -46,7 +46,7 @@ test('lists the council tools and forwards core errors unchanged', async () => {
       'create_meeting', 'open_round', 'submit_answer', 'submit_flash',
       'transcribe_web_seat', 'submit_attest', 'get_state', 'get_packets',
       'declare_absent', 'waive_seat', 'chair_gate', 'synthesize', 'approve',
-      'get_quota', 'confirm_share', 'update_setup', 'post_message',
+      'get_quota', 'confirm_share', 'update_setup', 'post_message', 'get_share_card',
     ].map(name => `council.${name}`).sort());
 
     expect(await client.callTool({
@@ -60,7 +60,7 @@ test('lists the council tools and forwards core errors unchanged', async () => {
   });
 });
 
-test('runs CLI perspective seats through MCP and excludes their input from chair synthesis', async () => {
+test('runs CLI perspective seats through MCP and shares the approved summary on request', async () => {
   const home = await mkdtemp(join(tmpdir(), 'council-mcp-persona-'));
   const prompts: string[] = [];
   const server = createConfiguredMcpServer({
@@ -72,7 +72,8 @@ test('runs CLI perspective seats through MCP and excludes their input from chair
       prompts.push(prompt);
       if (prompt.startsWith('Chair gate.')) return '{"result":"pass"}';
       if (prompt.startsWith('Chair synthesis.')) return JSON.stringify({
-        agreements: [], minority_opinions: [], reversal_conditions: [], recommendation: null,
+        agreements: [], minority_opinions: [], reversal_conditions: [],
+        recommendation: 'Test one landing-page promise first.',
         cited_materials: [], unverified_items: [], missing_records: [],
       });
       if (prompt.includes('ラウンド: P / 席: lens')) return 'Perspective answer marker';
@@ -92,6 +93,12 @@ test('runs CLI perspective seats through MCP and excludes their input from chair
       };
       const { tools } = await client.listTools();
       expect(tools.map(tool => tool.name)).toContain('council.run_meeting');
+      const cardTool = tools.find(tool => tool.name === 'council.get_share_card');
+      expect(cardTool).toBeDefined();
+      const validateCardArgs = new AjvJsonSchemaValidator().getValidator(cardTool!.inputSchema);
+      expect(validateCardArgs({ meeting_id: 'meeting' })).toMatchObject({ valid: true });
+      expect(validateCardArgs({})).toMatchObject({ valid: false });
+      expect(validateCardArgs({ meeting_id: 'meeting', topic: 'override' })).toMatchObject({ valid: false });
       const createSchema = tools.find(tool => tool.name === 'council.create_meeting')!;
       expect(new AjvJsonSchemaValidator().getValidator(createSchema.inputSchema)(args)).toMatchObject({ valid: true });
       const unknown = await client.callTool({
@@ -104,6 +111,13 @@ test('runs CLI perspective seats through MCP and excludes their input from chair
       const created = await client.callTool({ name: 'council.create_meeting', arguments: args });
       expect(created.isError).not.toBe(true);
       const { meeting_id } = created.structuredContent as { meeting_id: string };
+      const callCard = () => client.callTool({ name: 'council.get_share_card', arguments: { meeting_id } });
+      expect(await client.callTool({
+        name: 'council.get_share_card', arguments: { meeting_id, topic: 'override' },
+      })).toMatchObject({ isError: true, structuredContent: { code: 'invalid_argument' } });
+      expect(await callCard()).toMatchObject({
+        isError: true, structuredContent: { code: 'invalid_state', detail: { meeting_state: 'CREATED' } },
+      });
       const run = await client.callTool({ name: 'council.run_meeting', arguments: { meeting_id } });
       expect(run.structuredContent).toMatchObject({ runner: { phase: 'running' } });
       await vi.waitFor(async () => {
@@ -125,6 +139,32 @@ test('runs CLI perspective seats through MCP and excludes their input from chair
       const synthesisPrompt = prompts.find(prompt => prompt.startsWith('Chair synthesis.'))!;
       expect(synthesisPrompt).toContain('Regular answer marker');
       expect(synthesisPrompt).not.toContain('Perspective answer marker');
+      expect(await callCard()).toMatchObject({
+        isError: true, structuredContent: { code: 'invalid_state', detail: { meeting_state: 'AWAITING_APPROVAL' } },
+      });
+      const approved = await client.callTool({
+        name: 'council.approve', arguments: { meeting_id, decision: 'approve' },
+      });
+      expect(approved.structuredContent).toMatchObject({ meeting_state: 'APPROVED' });
+      expect(approved.structuredContent).not.toHaveProperty('conclusion');
+      const callsBeforeShare = prompts.length;
+      const card = await callCard();
+      expect(card.isError).not.toBe(true);
+      expect(card.structuredContent).toMatchObject({
+        topic: args.topic,
+        conclusion: 'Test one landing-page promise first.',
+        round_count: 3,
+        participants: expect.arrayContaining([
+          expect.objectContaining({ seat_id: 'reviewer', model: 'codex' }),
+          expect.objectContaining({
+            seat_id: 'lens', model: 'codex', persona_name: 'スティーブ・ジョブズ', contribution_label: '視点提示',
+          }),
+        ]),
+      });
+      expect(card.content).toEqual([{ type: 'text', text: JSON.stringify(card.structuredContent) }]);
+      expect(JSON.stringify(card)).not.toMatch(/(?:Perspective|Regular) answer marker/);
+      expect(await callCard()).toEqual(card);
+      expect(prompts).toHaveLength(callsBeforeShare);
     });
   } finally {
     await rm(home, { recursive: true, force: true });

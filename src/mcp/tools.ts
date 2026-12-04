@@ -94,6 +94,7 @@ export const inputSchemas = {
     }, 'method', 'confirmer', 'target_packet_id'),
   }, 'meeting_id', 'target_packet_id', 'method', 'result', 'evidence'),
   get_state: object(meeting, 'meeting_id'),
+  get_share_card: object(meeting, 'meeting_id'),
   get_packets: {
     ...object({
       ...meeting, caller_seat_id: string, round, ack_packet_ids: strings,
@@ -188,4 +189,8 @@ export const runMeetingTool: Tool = {
 export const councilTools: Tool[] = Object.entries(inputSchemas).map(([operation, inputSchema]) => ({
   name: `council.${operation}`,
   inputSchema,
+  ...(operation === 'get_share_card' ? {
+    description: 'Get a structured share-card summary for a completed meeting.',
+    annotations: { readOnlyHint: true },
+  } : {}),
 }));

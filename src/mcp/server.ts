@@ -102,7 +102,7 @@ export function createConfiguredMcpServer(env: NodeJS.ProcessEnv = process.env,
   if (!cliConfigs.codex.args) {
     cliConfigs.codex.args = ['exec', '--skip-git-repo-check', '--ephemeral', '--sandbox', 'read-only', '-'];
   }
-  const core = createCore({ home, isHuman: id => humans.has(id) });
+  const core = createCore({ home, isHuman: id => humans.has(id), personas });
   const getPersona = (persona_id: string) => {
     const persona = personas.get(persona_id);
     if (!persona) fail('invalid_argument', { persona_id });

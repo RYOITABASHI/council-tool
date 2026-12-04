@@ -1,6 +1,9 @@
 // PRODUCT.md §2.1–2.2, §3
 export type SeatConnection = 'cli' | 'api' | 'web' | 'local';
 export type SeatClass = 'real' | 'perspective' | 'critic';
+export const cliSeatKinds = { 'codex-cli': 'codex', 'claude-code-cli': 'claude' } as const;
+export const isCliSeatKind = (value: unknown): value is keyof typeof cliSeatKinds =>
+  typeof value === 'string' && Object.hasOwn(cliSeatKinds, value);
 
 // PRODUCT.md §2.2
 export type SharingPolicy =

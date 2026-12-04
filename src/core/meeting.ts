@@ -15,6 +15,8 @@ export const findPacket = (m: Meeting, id: string | null) => m.packets.find(p =>
 export const findSeat = (m: Pick<Meeting, 'setup'>, id: string | null) => m.setup.seats.find(s => s.seat_id === id);
 export const findRow = (r: RoundRecord | undefined, id: string | null) => r?.rows.find(row => row.seat_id === id);
 export const open = (m: Meeting, r: RoundRecord | undefined) => m.state === 'OPEN' && r !== undefined && r === currentRound(m);
+export const terminal = (m: Meeting): m is Meeting & { state: 'APPROVED' | 'REJECTED' } =>
+  m.state === 'APPROVED' || m.state === 'REJECTED';
 export const pending = (row: ReceptionRow | undefined) =>
   row?.state === 'pending' || row?.state === 'transcribed_pending_attest';
 export const initialReceptionRows = (setup: Meeting['setup'], round: Round, directedSeatId?: string): ReceptionRow[] =>

@@ -1,6 +1,6 @@
 import { continuation } from '../core/context-bundle.js';
 import type { Core } from '../core/index.js';
-import { ERROR_CODES } from '../core/types.js';
+import { cliSeatKinds, ERROR_CODES, isCliSeatKind } from '../core/types.js';
 import type { MeetingState, Round } from '../core/types.js';
 import { record } from '../core/validation.js';
 import { CliExecutionError, formatSeatPrompt, runCli, runCliSeat } from '../drivers/index.js';
@@ -8,10 +8,7 @@ import type { CliSeatConfig, ToolCaller } from '../drivers/index.js';
 import { gateArgs, gateInstructions, synthesisArgs, synthesisInstructions } from './chair-output.js';
 
 export { continuation };
-
-export const cliSeatKinds = { 'codex-cli': 'codex', 'claude-code-cli': 'claude' } as const;
-export const isCliSeatKind = (value: unknown): value is keyof typeof cliSeatKinds =>
-  typeof value === 'string' && Object.hasOwn(cliSeatKinds, value);
+export { cliSeatKinds, isCliSeatKind };
 
 type Phase = 'idle' | 'running' | 'awaiting_approval' | 'interrupted' | 'error' | 'done';
 type RunnerState = { phase: Phase; detail: string | null; updated_at: string };

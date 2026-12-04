@@ -87,6 +87,7 @@ const checks: Record<Operation, Check> = {
   submit_attest: shape({ ...meeting, target_packet_id: string, method: verbatim, result: oneOf('confirmed', 'mismatch'),
     evidence: shape({ method: verbatim, confirmer: v => string(v) && v.length > 0, target_packet_id: string }) }),
   get_state: shape(meeting),
+  get_share_card: shape(meeting),
   get_packets: shape({ ...meeting, caller_seat_id: string }, { round: roundId,
     view: oneOf('input', 'oversight'), ack_packet_ids: strings, delivery_epoch: integer }),
   declare_absent: shape(located),

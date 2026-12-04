@@ -888,3 +888,110 @@ it('restores perspective and critic contributions from P and excludes them from 
   expect(synthesis_packet.body.reception_summary).not.toContain('P:');
   expect(synthesis_packet.body.unverified_items.map(({ seat_id }) => seat_id)).toEqual(['a', 'a']);
 });
+
+describe('share card', () => {
+  const answers = {
+    a: 'Full initial answer: consider different pilot populations.',
+    lens: 'Full perspective answer: consider who can adopt it fastest.',
+  };
+
+  async function synthesized(withPersona: boolean, agreements = ['Agree to a small pilot.', 'Review the results.']) {
+    const core = new Core();
+    const { meeting_id } = await core.create_meeting(human, {
+      topic: 'Pilot rollout', chair: { principal: human.id },
+      seats: [
+        { seat_id: 'a', principal: seat, connection: 'cli', role: 'codex-cli' },
+        ...(withPersona ? [
+          { seat_id: 'lens', principal: 'lens-user', connection: 'cli', role: 'claude-code-cli', persona_id: 'jobs' },
+        ] : []),
+      ],
+    });
+    for (const round of withPersona ? ['R0', 'P', 'R1'] : ['R0', 'R1']) {
+      const seat_id = round === 'P' ? 'lens' : 'a';
+      await core.open_round(human, { meeting_id, round });
+      await core.submit_answer(round === 'P' ? 'lens-user' : seat, {
+        meeting_id, round, seat_id, body: answers[seat_id],
+      });
+    }
+    await core.chair_gate(human, { meeting_id, result: 'pass' });
+    await core.synthesize(human, {
+      meeting_id,
+      body: {
+        ...draft,
+        agreements,
+        ...(withPersona ? {
+          recommendation: 'Start with one team.\nReview after two weeks.\nAdditional detail.',
+          minority_opinions: [{ seat_id: 'a', opinion: 'Use two teams.\nAdditional detail.' }],
+        } : {}),
+      },
+    });
+    return { core, meeting_id };
+  }
+
+  it('uses only summary fields and marks a persona seat as a perspective', async () => {
+    const { core, meeting_id } = await synthesized(true);
+    await core.approve(human, { meeting_id, decision: 'approve' });
+
+    const card = await core.get_share_card(human, { meeting_id });
+
+    expect(card).toEqual({
+      topic: 'Pilot rollout',
+      meeting_state: 'APPROVED',
+      participants: [
+        { seat_id: 'a', model: 'codex' },
+        { seat_id: 'lens', model: 'claude', persona_name: 'スティーブ・ジョブズ', contribution_label: '視点提示' },
+      ],
+      conclusion: 'Start with one team.\nReview after two weeks.',
+      minority_opinion: 'Use two teams.',
+      round_count: 3,
+    });
+    for (const answer of Object.values(answers)) expect(JSON.stringify(card)).not.toContain(answer);
+  });
+
+  it('falls back to agreements in a completed meeting without persona seats', async () => {
+    const { core, meeting_id } = await synthesized(false);
+    await core.approve(human, { meeting_id, decision: 'approve' });
+
+    await expect(core.get_share_card(human, { meeting_id })).resolves.toEqual({
+      topic: 'Pilot rollout',
+      meeting_state: 'APPROVED',
+      participants: [{ seat_id: 'a', model: 'codex' }],
+      conclusion: 'Agree to a small pilot.\nReview the results.',
+      round_count: 2,
+    });
+  });
+
+  it('rejects a card request while the synthesis awaits approval', async () => {
+    const { core, meeting_id } = await synthesized(false);
+
+    await expect(core.get_share_card(human, { meeting_id })).rejects.toEqual({
+      code: 'invalid_state', detail: { meeting_state: 'AWAITING_APPROVAL' },
+    });
+  });
+
+  it('marks a completed synthesis without a recorded conclusion', async () => {
+    const { core, meeting_id } = await synthesized(false, []);
+    await core.approve(human, { meeting_id, decision: 'approve' });
+
+    await expect(core.get_share_card(human, { meeting_id })).resolves.toMatchObject({
+      conclusion: '結論は記録されていません。',
+    });
+  });
+
+  it('labels a rejected synthesis with its final decision', async () => {
+    const { core, meeting_id } = await synthesized(false);
+    await core.approve(human, { meeting_id, decision: 'reject' });
+
+    await expect(core.get_share_card(human, { meeting_id })).resolves.toMatchObject({
+      meeting_state: 'REJECTED',
+      conclusion: 'Agree to a small pilot.\nReview the results.',
+    });
+  });
+
+  it('applies the synthesis oversight boundary to cards', async () => {
+    const { core, meeting_id } = await synthesized(false);
+    await core.approve(human, { meeting_id, decision: 'approve' });
+
+    await expect(core.get_share_card(seat, { meeting_id })).rejects.toEqual({ code: 'unauthorized' });
+  });
+});
