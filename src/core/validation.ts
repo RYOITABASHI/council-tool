@@ -1,6 +1,6 @@
 import { parseAbsolute } from './clock.js';
 import type { Operation, Operations, Setup, SetupUpdate } from './model.js';
-import { QUOTA_LIMITS, ROUNDS } from './types.js';
+import { QUOTA_LIMITS, ROUNDS, seatClass } from './types.js';
 import type { CouncilError, ErrorCode, SeatConfig } from './types.js';
 
 export function fail(code: ErrorCode, detail?: Record<string, unknown>): never {
@@ -28,6 +28,7 @@ const strings = array(string);
 const id: Check = v => string(v) && /^[A-Za-z0-9_-]+$/.test(v) && !/\s/u.test(v);
 const seatId: Check = v => id(v) && v !== 'chair' && v !== 'human';
 const roundId: Check = v => {
+  if (v === 'P') return true;
   if (typeof v !== 'string' || !v.startsWith('R')) return false;
   const index = Number(v.slice(1));
   return Number.isSafeInteger(index) && index >= 0 && v === `R${index}`;
@@ -43,6 +44,7 @@ const roundSetting = shape({}, { deadline: nullable(deadline), quorum: positive 
 const chair = { principal: string, display_name: nullable(string), seat_id: seatId };
 const seat = {
   principal: string, connection: oneOf('cli', 'api', 'web', 'local'), role: string,
+  seat_class: oneOf('real', 'perspective', 'critic'), persona_id: id,
   shared_materials: strings, seat_specific_materials: array(shape({ id })),
   sharing_policy: (v: unknown) => oneOf('no_share', 'share_with_confirmation', 'share_freely')(v)
     || shape({ kind: oneOf('share_with_seat'), seat_ids: array(id) })(v),
@@ -75,7 +77,7 @@ const checks: Record<Operation, Check> = {
   create_meeting: shape({ topic: string, chair: shape({ principal: string }, chair),
     seats: array(shape({ seat_id: seatId, principal: string, connection: seat.connection }, seat)) }, setup),
   update_setup: shape(meeting, { ...setup, chair: shape({}, chair), seats: array(shape({ seat_id: seatId }, seat)) }),
-  open_round: v => shape({ ...meeting, round: oneOf('R0', 'R1') }, { deadline })(v) ||
+  open_round: v => shape({ ...meeting, round: oneOf('R0', 'P', 'R1') }, { deadline })(v) ||
     shape({ ...meeting, mention: shape({ seat_id: seatId, text: v => string(v) && !blank(v) }) }, { deadline })(v),
   submit_answer: shape(sub, { ...optionalSubmission, claims: array(shape({}, {
     statement: nullable(string), reversal_condition: nullable(string),
@@ -161,6 +163,9 @@ export function mergeSetup(args: SetupUpdate, old?: Setup): Setup {
   const seats = ordered.map(({ seat_id }) => {
     const item = { ...existing(seat_id), ...update(seat_id) };
     requireArgument(item.principal !== undefined && item.connection !== undefined);
+    const kind = seatClass(item);
+    requireArgument((kind === 'perspective') === (item.persona_id !== undefined));
+    requireArgument(kind === 'real' || item.connection === 'cli');
     const limit = QUOTA_LIMITS[item.connection];
     const quota = item.quota ?? limit.default;
     requireArgument(quota <= limit.max);
@@ -172,7 +177,7 @@ export function mergeSetup(args: SetupUpdate, old?: Setup): Setup {
     if (typeof policy === 'object') requireArgument(policy.seat_ids.every(id => ids.has(id)));
   }
   if (chair.seat_id !== undefined) {
-    requireArgument(seats.some(s => s.seat_id === chair.seat_id && s.principal === chair.principal));
+    requireArgument(seats.some(s => seatClass(s) === 'real' && s.seat_id === chair.seat_id && s.principal === chair.principal));
   }
   const round_settings = { ...old?.round_settings };
   for (const round of ROUNDS) {
@@ -181,8 +186,9 @@ export function mergeSetup(args: SetupUpdate, old?: Setup): Setup {
     };
   }
   const quorum = args.quorum ?? old?.quorum;
+  const realSeats = seats.filter(seat => seatClass(seat) === 'real').length;
   for (const count of [quorum, ...Object.values(round_settings).map(r => r?.quorum)]) {
-    requireArgument(count === undefined || count <= seats.length);
+    requireArgument(count === undefined || count <= realSeats);
   }
   return {
     chair: { ...chair, principal: chair.principal }, seats, round_settings,

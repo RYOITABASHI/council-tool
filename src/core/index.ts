@@ -11,8 +11,9 @@ import {
 } from './meeting.js';
 import { answer } from './model.js';
 import type { Delivery, Meeting, NoteAttribution, Operation, Operations, Principal, Setup } from './model.js';
-import { resolveMaterial, synthesis } from './synthesis.js';
+import { eligibleForSynthesis, resolveMaterial, synthesis } from './synthesis.js';
 import type { CouncilError, Round, RoundState, StoredSeatConfig } from './types.js';
+import { seatClass } from './types.js';
 import { fail, mergeSetup, record, requireArgument, validate } from './validation.js';
 import { acknowledgeInput, getPackets, getState, inputPacketAllowed, packetIntact, runnerEvidence } from './views.js';
 import type { InputReceipt } from './views.js';
@@ -103,7 +104,7 @@ function submit(m: Meeting, c: Call, a: Operations['submit_answer'], web: boolea
   const deadline_eligible = !r ? null :
     !r.deadline || predecessor !== null || compare(instant(c.received), r.deadline) <= 0;
   const quotaExceeded = used(m, seat) >= seat.quota;
-  if (!open(m, r) || (seat.connection === 'web') !== web ||
+  if (!open(m, r) || !row || (seat.connection === 'web') !== web ||
       (r?.directedSeatId !== undefined && r.directedSeatId !== a.seat_id) ||
       closedSeat(row?.state) || !deadline_eligible || quotaExceeded) {
     fail('invalid_state', {
@@ -545,14 +546,18 @@ export class Core {
       // Admit the note and its round together so a rejected opening leaves no stray note.
       const { packet_id } = postNote(m, c, { text }, humanMention
         ? { origin: { kind: 'human', principal: c.principal }, addressee: seat_id } : chairNote(c));
-      const round_state = startRound(m, `R${m.rounds.length}`, args.deadline, c.now, c.position, seat_id);
+      const round_state = startRound(m, `R${m.rounds.filter(r => r.state.round !== 'P').length}`,
+        args.deadline, c.now, c.position, seat_id);
       currentRound(m)!.requestPacketId = packet_id;
       // A mention's caller needs the note it just committed (the facade returns it so the app
       // can anchor on this exact note); a plain round opening has no note to name.
       return { ...ok, round_state, packet_id };
     }
+    const hasPerspectives = m.setup.seats.some(seat => seatClass(seat) !== 'real');
+    const preceding = args.round === 'P' || !hasPerspectives ? 'R0' : 'P';
     if (args.round === 'R0' ? m.state !== 'CREATED' || !hasHuman()
-      : m.state !== 'GATE' || currentRound(m)?.state.round !== 'R0') stateError(m);
+      : m.state !== 'GATE' || currentRound(m)?.state.round !== preceding ||
+        (args.round === 'P' && !hasPerspectives)) stateError(m);
     return { ...ok, round_state: startRound(m, args.round, args.deadline, c.now, c.position) };
   }
 
@@ -584,7 +589,7 @@ export class Core {
       const r = findRound(m, args.round);
       const row = chair ? undefined : findRow(r, args.seat_id);
       const quotaExceeded = seat !== undefined && used(m, seat) >= seat.quota;
-      if (!open(m, r) || closedSeat(row?.state) || quotaExceeded) {
+      if (!open(m, r) || (seat && !row) || closedSeat(row?.state) || quotaExceeded) {
         fail('invalid_state', { ...receptionDetail(r, row), ...(quotaExceeded ? { quota_exceeded: true } : {}) });
       }
       return result(append(m, c.now, 'flash', { round: args.round, seat_id: args.seat_id, supersedes: null },
@@ -642,6 +647,16 @@ export class Core {
     return this.run('get_state', p, a, (m, _, c) => {
       chairOnly(m, c);
       return { ...getState(m, c.principal, c.human), ...runnerEvidence(m) };
+    }, true);
+  }
+
+  getSynthesisPackets(p: Principal, a: unknown) {
+    return this.run('get_state', p, a, (m, args, c) => {
+      chairOnly(m, c);
+      const visible = getPackets(m, c.principal, c.human,
+        { meeting_id: args.meeting_id, caller_seat_id: 'chair', view: 'oversight' }, c.now, c.position);
+      return visible.new_packets.filter(entry => 'packet' in entry)
+        .filter(entry => eligibleForSynthesis(m, entry.packet));
     }, true);
   }
 

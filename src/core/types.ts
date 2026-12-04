@@ -1,5 +1,6 @@
 // PRODUCT.md §2.1–2.2, §3
 export type SeatConnection = 'cli' | 'api' | 'web' | 'local';
+export type SeatClass = 'real' | 'perspective' | 'critic';
 
 // PRODUCT.md §2.2
 export type SharingPolicy =
@@ -13,6 +14,8 @@ export interface SeatConfig {
   seat_id: string;
   principal: string;
   connection: SeatConnection;
+  seat_class?: SeatClass;
+  persona_id?: string;
   role?: string;
   shared_materials?: string[];
   seat_specific_materials?: { id: string }[];
@@ -27,6 +30,9 @@ export interface SeatConfig {
 // PRODUCT.md §3, PROTOCOL.md §9
 export type StoredSeatConfig = SeatConfig & { quota: number };
 
+export const seatClass = (seat: Pick<SeatConfig, 'seat_class' | 'persona_id'>): SeatClass =>
+  seat.seat_class ?? (seat.persona_id === undefined ? 'real' : 'perspective');
+
 // PROTOCOL.md §9, PRODUCT.md §3
 const nonWebQuota = { default: 10, max: 20 } as const;
 export const QUOTA_LIMITS = {
@@ -37,7 +43,7 @@ export const QUOTA_LIMITS = {
 } as const satisfies Record<SeatConnection, { default: number; max: number }>;
 
 // The initial lifecycle has three configured rounds; directed rounds can continue the sequence.
-export type Round = `R${number}`;
+export type Round = `R${number}` | 'P';
 export const ROUNDS: readonly Round[] = ['R0', 'R1', 'R2'];
 
 // PROTOCOL.md §1.2 (BARRIER is an internal transition marker)

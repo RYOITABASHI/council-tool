@@ -19,6 +19,10 @@ type Snapshot = Awaited<ReturnType<Core['get_state']>>;
 type MeetingSeat = Snapshot['seats'][number];
 type CliSeat = { seat_id: string; kind: CliSeatConfig['kind'] };
 type Mention = { seat_id: string; text: string };
+type RunnerOptions = {
+  seatPromptPrefix?: (seat: MeetingSeat) => string;
+  chairKind?: CliSeatConfig['kind'];
+};
 
 class RunnerError extends Error {}
 
@@ -47,14 +51,19 @@ export class HostRunner {
     private readonly principal: string,
     private readonly execute = runCli,
     private readonly cliConfigs: Partial<Record<CliSeatConfig['kind'], CliSeatConfig>> = {},
+    private readonly options: RunnerOptions = {},
   ) {}
 
   private cliConfig(kind: CliSeatConfig['kind']): CliSeatConfig {
     return this.cliConfigs[kind] ?? { kind };
   }
 
-  async status(meeting_id: string) {
-    const state = await this.getCore().get_state(this.principal, { meeting_id });
+  hasStatus(meeting_id: string): boolean {
+    return this.states.has(meeting_id);
+  }
+
+  async status(meeting_id: string, snapshot?: Snapshot) {
+    const state = snapshot ?? await this.getCore().get_state(this.principal, { meeting_id });
     return this.classify(meeting_id, state);
   }
 
@@ -103,7 +112,10 @@ export class HostRunner {
       const core = this.getCore();
       const state = await core.get_state(this.principal, { meeting_id });
       if (state.meeting_state !== 'CREATED') stateConflict(state.meeting_state);
-      state.seats.forEach(cliSeat);
+      state.seats.forEach(seat => {
+        cliSeat(seat);
+        this.options.seatPromptPrefix?.(seat);
+      });
       await core.open_round(this.principal, { meeting_id, round: 'R0' });
       return () => this.continueRun(meeting_id);
     });
@@ -188,6 +200,9 @@ export class HostRunner {
       switch (plan.step) {
         case 'complete':
           return;
+        case 'open_p':
+          await core.open_round(this.principal, { meeting_id, round: 'P' });
+          break;
         case 'open_r1':
           await core.open_round(this.principal, { meeting_id, round: 'R1' });
           break;
@@ -236,8 +251,13 @@ export class HostRunner {
         throw new RunnerError('internal_error: driver requested an unsupported council operation');
       };
       const seatPrompt = formatSeatPrompt(assignment, input.packets);
-      const prompt = input.mentionText === undefined ? seatPrompt :
+      const body = input.mentionText === undefined ? seatPrompt :
         `Direct request from the human to @${seat_id}. Answer this request:\n${input.mentionText}\n\n${seatPrompt}`;
+      const seat = ready.seats.find(candidate => candidate.seat_id === seat_id)!;
+      const prefix = round === 'R1' && ready.round_states.some(roundState => roundState.round === 'P')
+        ? 'R0 の初期見解から変更した点とその理由を明記してください。変更がない場合はその旨を明記してください。'
+        : this.options.seatPromptPrefix?.(seat);
+      const prompt = prefix ? `${prefix}\n\n${body}` : body;
       try {
         await runCliSeat({ ...assignment, prompt }, this.cliConfig(kind), submit, this.execute);
       } catch (error) {
@@ -273,16 +293,14 @@ export class HostRunner {
 
   private async chairStep<Input, Result>(meeting_id: string, stage: 'gate' | 'synthesis', instructions: string,
     parse: (meeting_id: string, value: unknown) => Input, submit: (args: Input) => Promise<Result>) {
-    const { new_packets } = await this.getCore().get_packets(this.principal, {
-      meeting_id, view: 'oversight', caller_seat_id: 'chair',
-    });
+    const new_packets = await this.getCore().getSynthesisPackets(this.principal, { meeting_id });
     const packets = JSON.stringify(new_packets, null, 2);
     let reason = '';
     for (let attempt = 0; attempt < 2; attempt++) {
       const retry = reason ? `\nThe previous output was rejected. ${reason} Return corrected JSON only.` : '';
       let output: string;
       try {
-        output = await this.execute(this.cliConfig('codex'), `${instructions}${retry}\n\n${packets}`);
+        output = await this.execute(this.cliConfig(this.options.chairKind ?? 'codex'), `${instructions}${retry}\n\n${packets}`);
       } catch (error) {
         if (error instanceof CliExecutionError) {
           throw new RunnerError(`chair_driver_error: the ${stage} call failed (${error.disposition}: ${error.message})`);

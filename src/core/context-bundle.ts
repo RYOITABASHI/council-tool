@@ -14,7 +14,7 @@ type RunnerSnapshot = ReturnType<typeof getState> & ReturnType<typeof runnerEvid
 
 type UnfinishedTask =
   | { kind: 'seat'; round: Round; seat_id: string }
-  | { kind: 'open_r1' | 'gate' | 'synthesis' };
+  | { kind: 'open_p' | 'open_r1' | 'gate' | 'synthesis' };
 
 function nextStep(state: RunnerSnapshot) {
   const round = state.round_states.at(-1);
@@ -29,7 +29,13 @@ function nextStep(state: RunnerSnapshot) {
     return { step: 'round', round: round.round, seats, directed, waive } as const;
   }
   if (state.meeting_state === 'GATE' && round?.phase === 'frozen') {
-    if (round.round === 'R0') return { step: 'open_r1', seats: state.seats } as const;
+    if (round.round === 'R0') {
+      const perspectives = state.seats.filter(seat => seat.seat_class !== 'real');
+      if (perspectives.length) return { step: 'open_p', seats: perspectives } as const;
+    }
+    if (round.round === 'R0' || round.round === 'P') {
+      return { step: 'open_r1', seats: state.seats.filter(seat => seat.seat_class === 'real') } as const;
+    }
     if (round.round === 'R1' && state.r1Gate === null) return { step: 'gate', seats: [] } as const;
   }
   // A gate commit moves to OPEN (R2) or SYNTHESIZING in the same write.
