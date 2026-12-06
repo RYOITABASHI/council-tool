@@ -4,11 +4,12 @@ import {
   ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet,
   Text, TextInput, View,
 } from 'react-native';
-import { createMeeting, describeFacadeError, fetchCliSeatKinds, startMeeting } from '../api';
+import { createMeeting, describeFacadeError, fetchCliSeatKinds, fetchPersonas, startMeeting } from '../api';
 import { useTheme } from '../components/styles';
+import { buildMeetingRequest, MAX_PERSPECTIVE_SEATS, MIN_PERSPECTIVE_SEATS, togglePersona } from '../personaSelection';
 import { AGENT_PRESETS, loadSettings } from '../storage';
 import type { Settings } from '../storage';
-import type { CliSeatKinds, SeatKind } from '../types';
+import type { CliSeatKinds, PersonaMetadata, SeatKind } from '../types';
 import { navigationGate } from '../navigationGate';
 
 const presets = AGENT_PRESETS.map(preset => ({
@@ -50,6 +51,12 @@ export default function ComposeScreen() {
   const [createdId, setCreatedId] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  const [personas, setPersonas] = useState<PersonaMetadata[]>();
+  const [personasFailed, setPersonasFailed] = useState(false);
+  const [personaRetry, setPersonaRetry] = useState(0);
+  const [registrySettings, setRegistrySettings] = useState<Settings>();
+  const [selectedPersonas, setSelectedPersonas] = useState<string[]>([]);
+  const [selectionReason, setSelectionReason] = useState('');
   const focused = useRef(false);
   const inFlight = useRef(false);
   // What /health reports for this host; undefined while loading or when it cannot be read ("unknown").
@@ -73,6 +80,24 @@ export default function ComposeScreen() {
     return () => { current = false; };
   }, [healthUrl]);
 
+  const token = settings?.token ?? '';
+  if (settings?.facadeUrl !== registrySettings?.facadeUrl || token !== (registrySettings?.token ?? '')) {
+    setRegistrySettings(settings);
+    setPersonas(undefined);
+    setPersonasFailed(false);
+    setSelectedPersonas([]);
+    setSelectionReason('');
+  }
+  useEffect(() => {
+    if (!healthUrl) return;
+    let current = true;
+    void fetchPersonas(healthUrl, token).then(
+      entries => { if (current) setPersonas(entries); },
+      () => { if (current) setPersonasFailed(true); },
+    );
+    return () => { current = false; };
+  }, [healthUrl, token, personaRetry]);
+
   if (!settings) return <ActivityIndicator accessibilityLabel="読み込み中" color={colors.accent} style={styles.loading} />;
 
   const facadeUrl = settings.facadeUrl.trim();
@@ -94,8 +119,10 @@ export default function ComposeScreen() {
     seatCounts[id] ?? (settings.selectedAgents.includes(id) && !unavailableOn(seatKinds, id) ? 1 : 0);
   const seats = presets.flatMap(({ id, seat_id }) =>
     seatIdsFor(seat_id, countFor(id)).map(seatId => ({ seat_id: seatId, kind: id })));
-  const trimmedTopic = topic.trim();
-  const canSubmit = !!trimmedTopic && seats.length > 0 && !busy;
+  const perspectiveRunner = (['codex-cli', 'claude-code-cli'] as const)
+    .find(kind => !unavailableOn(seatKinds, kind));
+  const request = buildMeetingRequest(topic.trim(), seats, selectedPersonas, selectionReason, perspectiveRunner);
+  const canSubmit = !busy && (request !== undefined || createdId !== undefined);
   const formLocked = busy || createdId !== undefined;
 
   async function submit() {
@@ -104,10 +131,10 @@ export default function ComposeScreen() {
     setBusy(true);
     setError(undefined);
     try {
-      const token = settings.token;
       let meetingId = createdId;
       if (meetingId === undefined) {
-        const result = await createMeeting(facadeUrl, token, { topic: trimmedTopic, seats });
+        if (!request) return;
+        const result = await createMeeting(facadeUrl, token, request);
         meetingId = result.meeting_id;
         setCreatedId(meetingId);
       }
@@ -171,6 +198,68 @@ export default function ComposeScreen() {
               </View>
             );
           })}
+        </View>
+        <View style={ui.card}>
+          <Text accessibilityRole="header" style={ui.title}>視点席を召喚</Text>
+          <Text style={ui.muted}>
+            任意で{MIN_PERSPECTIVE_SEATS}〜{MAX_PERSPECTIVE_SEATS}席を選べます。視点席は投票に参加しません。
+          </Text>
+          {personasFailed ? (
+            <>
+              <Text accessibilityLiveRegion="polite" style={[ui.body, { color: colors.red }]}>視点席を読み込めませんでした</Text>
+              <Pressable accessibilityRole="button" disabled={formLocked}
+                style={[ui.button, formLocked && ui.disabled]} onPress={() => {
+                  setPersonasFailed(false);
+                  setPersonaRetry(value => value + 1);
+                }}>
+                <Text style={[ui.label, ui.buttonText]}>再読み込み</Text>
+              </Pressable>
+            </>
+          ) : personas === undefined ? (
+            <ActivityIndicator accessibilityLabel="視点席を読み込み中" color={colors.accent} />
+          ) : personas.length === 0 ? (
+            <Text style={ui.muted}>登録済みの視点席はありません</Text>
+          ) : (
+            <>
+              {personas.map(persona => {
+                const selected = selectedPersonas.includes(persona.id);
+                const disabled = formLocked || (!selected && selectedPersonas.length >= MAX_PERSPECTIVE_SEATS);
+                return (
+                  <View key={persona.id} style={[ui.button, styles.seat]}>
+                    <Text style={ui.label}>{persona.name}</Text>
+                    <Text style={ui.body}>{persona.description}</Text>
+                    <View style={styles.seatHeading}>
+                      {persona.tags.map((tag, index) => <Text key={index} style={ui.chip}>{tag}</Text>)}
+                    </View>
+                    <Text style={ui.body}>盲点：{persona.blind_spot}</Text>
+                    <Pressable accessibilityRole="checkbox"
+                      accessibilityLabel={`${persona.name}を視点席に選ぶ`}
+                      accessibilityState={{ checked: selected, disabled }} disabled={disabled}
+                      onPress={() => setSelectedPersonas(previous => togglePersona(previous, persona.id))}
+                      style={[ui.button, selected && ui.primary, disabled && ui.disabled]}>
+                      <Text style={[selected ? ui.primaryText : ui.label, ui.buttonText]}>
+                        {selected ? '選択済み' : '選ぶ'}
+                      </Text>
+                    </Pressable>
+                  </View>
+                );
+              })}
+              <Text accessibilityLiveRegion="polite" style={ui.muted}>
+                選択中 {selectedPersonas.length} / {MAX_PERSPECTIVE_SEATS}席
+                {selectedPersonas.length === 1 ? '。あと1席選ぶか、選択を解除してください。' : ''}
+              </Text>
+              {selectedPersonas.length > 0 && (
+                <>
+                  {perspectiveRunner === undefined && <Text style={[ui.body, { color: colors.red }]}>
+                    視点席の実行には利用可能なCLIが必要です
+                  </Text>}
+                  <Text style={ui.label}>選定理由（任意）</Text>
+                  <TextInput accessibilityLabel="選定理由（任意）" style={ui.input} multiline
+                    value={selectionReason} onChangeText={setSelectionReason} editable={!formLocked} textAlignVertical="top" />
+                </>
+              )}
+            </>
+          )}
         </View>
         {!!error && <Text accessibilityLiveRegion="polite" style={[ui.body, { color: colors.red }]}>{error}</Text>}
         {error && createdId !== undefined && (

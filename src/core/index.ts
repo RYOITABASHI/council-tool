@@ -44,9 +44,11 @@ function newDelivery(seat_id: string, epoch = 1): Delivery {
   return { seat_id, epoch, sent: [], ack: [], notices: [] };
 }
 
-function newMeeting(topic: string, setup: Setup, c: Call, reopens: string | null = null) {
+function newMeeting(topic: string, setup: Setup, c: Call, reopens: string | null = null,
+  persona_selection_reason?: string) {
   const m: Meeting = {
     id: randomUUID(), topic, setup, setupVersion: 1, convener: c.principal, convenerHuman: c.principalHuman,
+    ...(persona_selection_reason === undefined ? {} : { persona_selection_reason }),
     state: 'CREATED', reopens, created: String(c.now.monotonic), timeoutAt: null, timeoutOrder: 0,
     timeoutExceeded: false, rounds: [], packets: [], confirmations: [], audit: [],
     delivery: setup.seats.map(s => newDelivery(s.seat_id)),
@@ -491,7 +493,7 @@ export class Core {
 
   create_meeting = (p: Principal, a: unknown) =>
     this.run('create_meeting', p, a, (_, args, c) => ({
-      ...ok, meeting_id: newMeeting(args.topic, mergeSetup(args), c),
+      ...ok, meeting_id: newMeeting(args.topic, mergeSetup(args), c, null, args.persona_selection_reason),
     }));
 
   update_setup = (p: Principal, a: unknown) =>
@@ -719,7 +721,7 @@ export class Core {
       if (args.decision === 'reopen') {
         m.rejectionReason = 'reopened';
         const new_meeting_id = newMeeting(args.reopen_points!.join(' / '), m.setup,
-          { ...c, principalHuman: true }, m.id);
+          { ...c, principalHuman: true }, m.id, m.persona_selection_reason);
         return { ...ok, meeting_state: m.state, new_meeting_id };
       }
       if (args.decision === 'reject') m.rejectionReason = 'rejected';

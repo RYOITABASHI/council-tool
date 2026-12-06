@@ -5,15 +5,17 @@ import { buildSeatContext } from './context-bundle.js';
 import { compare, instant, systemClock } from './clock.js';
 import { absence, anySeat, append, audit, bound, checkOverride, currentRound, findPacket, findRound, findRow, findSeat, freeze, ok, open, pending, receptionDetail, sameSeatBinding, startRound, stateError, } from './meeting.js';
 import { answer } from './model.js';
-import { resolveMaterial, synthesis } from './synthesis.js';
+import { eligibleForSynthesis, resolveMaterial, synthesis } from './synthesis.js';
+import { seatClass } from './types.js';
 import { fail, mergeSetup, record, requireArgument, validate } from './validation.js';
 import { acknowledgeInput, getPackets, getState, inputPacketAllowed, packetIntact, runnerEvidence } from './views.js';
 function newDelivery(seat_id, epoch = 1) {
     return { seat_id, epoch, sent: [], ack: [], notices: [] };
 }
-function newMeeting(topic, setup, c, reopens = null) {
+function newMeeting(topic, setup, c, reopens = null, persona_selection_reason) {
     const m = {
         id: randomUUID(), topic, setup, setupVersion: 1, convener: c.principal, convenerHuman: c.principalHuman,
+        ...(persona_selection_reason === undefined ? {} : { persona_selection_reason }),
         state: 'CREATED', reopens, created: String(c.now.monotonic), timeoutAt: null, timeoutOrder: 0,
         timeoutExceeded: false, rounds: [], packets: [], confirmations: [], audit: [],
         delivery: setup.seats.map(s => newDelivery(s.seat_id)),
@@ -65,7 +67,7 @@ function submit(m, c, a, web) {
     const deadline_eligible = !r ? null :
         !r.deadline || predecessor !== null || compare(instant(c.received), r.deadline) <= 0;
     const quotaExceeded = used(m, seat) >= seat.quota;
-    if (!open(m, r) || (seat.connection === 'web') !== web ||
+    if (!open(m, r) || !row || (seat.connection === 'web') !== web ||
         (r?.directedSeatId !== undefined && r.directedSeatId !== a.seat_id) ||
         closedSeat(row?.state) || !deadline_eligible || quotaExceeded) {
         fail('invalid_state', {
@@ -458,7 +460,7 @@ export class Core {
         }, true);
     }
     create_meeting = (p, a) => this.run('create_meeting', p, a, (_, args, c) => ({
-        ...ok, meeting_id: newMeeting(args.topic, mergeSetup(args), c),
+        ...ok, meeting_id: newMeeting(args.topic, mergeSetup(args), c, null, args.persona_selection_reason),
     }));
     update_setup = (p, a) => this.run('update_setup', p, a, (m, args, c) => {
         if (m.convener !== c.principal)
@@ -511,14 +513,17 @@ export class Core {
             // Admit the note and its round together so a rejected opening leaves no stray note.
             const { packet_id } = postNote(m, c, { text }, humanMention
                 ? { origin: { kind: 'human', principal: c.principal }, addressee: seat_id } : chairNote(c));
-            const round_state = startRound(m, `R${m.rounds.length}`, args.deadline, c.now, c.position, seat_id);
+            const round_state = startRound(m, `R${m.rounds.filter(r => r.state.round !== 'P').length}`, args.deadline, c.now, c.position, seat_id);
             currentRound(m).requestPacketId = packet_id;
             // A mention's caller needs the note it just committed (the facade returns it so the app
             // can anchor on this exact note); a plain round opening has no note to name.
             return { ...ok, round_state, packet_id };
         }
+        const hasPerspectives = m.setup.seats.some(seat => seatClass(seat) !== 'real');
+        const preceding = args.round === 'P' || !hasPerspectives ? 'R0' : 'P';
         if (args.round === 'R0' ? m.state !== 'CREATED' || !hasHuman()
-            : m.state !== 'GATE' || currentRound(m)?.state.round !== 'R0')
+            : m.state !== 'GATE' || currentRound(m)?.state.round !== preceding ||
+                (args.round === 'P' && !hasPerspectives))
             stateError(m);
         return { ...ok, round_state: startRound(m, args.round, args.deadline, c.now, c.position) };
     }
@@ -546,7 +551,7 @@ export class Core {
         const r = findRound(m, args.round);
         const row = chair ? undefined : findRow(r, args.seat_id);
         const quotaExceeded = seat !== undefined && used(m, seat) >= seat.quota;
-        if (!open(m, r) || closedSeat(row?.state) || quotaExceeded) {
+        if (!open(m, r) || (seat && !row) || closedSeat(row?.state) || quotaExceeded) {
             fail('invalid_state', { ...receptionDetail(r, row), ...(quotaExceeded ? { quota_exceeded: true } : {}) });
         }
         return result(append(m, c.now, 'flash', { round: args.round, seat_id: args.seat_id, supersedes: null }, { body: args.body, basis: args.basis }, anySeat(m, c.principal) ? {} : { heldFor: args.round }));
@@ -603,6 +608,14 @@ export class Core {
             return { ...getState(m, c.principal, c.human), ...runnerEvidence(m) };
         }, true);
     }
+    getSynthesisPackets(p, a) {
+        return this.run('get_state', p, a, (m, args, c) => {
+            chairOnly(m, c);
+            const visible = getPackets(m, c.principal, c.human, { meeting_id: args.meeting_id, caller_seat_id: 'chair', view: 'oversight' }, c.now, c.position);
+            return visible.new_packets.filter(entry => 'packet' in entry)
+                .filter(entry => eligibleForSynthesis(m, entry.packet));
+        }, true);
+    }
     getSeatContext(p, target, mode = 'snapshot') {
         const { meeting_id, round, seat_id } = target;
         return this.run('get_packets', p, { meeting_id, caller_seat_id: seat_id, view: 'input' }, (m, args, c) => {
@@ -649,7 +662,7 @@ export class Core {
         m.state = args.decision === 'approve' ? 'APPROVED' : 'REJECTED';
         if (args.decision === 'reopen') {
             m.rejectionReason = 'reopened';
-            const new_meeting_id = newMeeting(args.reopen_points.join(' / '), m.setup, { ...c, principalHuman: true }, m.id);
+            const new_meeting_id = newMeeting(args.reopen_points.join(' / '), m.setup, { ...c, principalHuman: true }, m.id, m.persona_selection_reason);
             return { ...ok, meeting_state: m.state, new_meeting_id };
         }
         if (args.decision === 'reject')

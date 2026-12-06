@@ -91,6 +91,7 @@ export interface ShareConfirmation {
 export interface Meeting {
   id: string;
   topic: string;
+  persona_selection_reason?: string;
   convener: string;
   convenerHuman: boolean;
   setup: Setup;
@@ -119,7 +120,9 @@ export type SynthesisDraft = Pick<SynthesisBody,
 type Located = { meeting_id: string; round: Round; seat_id: string };
 type Submission = Located & AnswerBody & { supersedes?: string | null };
 export interface Operations {
-  create_meeting: Partial<Omit<Setup, 'chair' | 'seats'>> & { topic: string; seats: SeatConfig[]; chair: ChairConfig };
+  create_meeting: Partial<Omit<Setup, 'chair' | 'seats'>> & {
+    topic: string; seats: SeatConfig[]; chair: ChairConfig; persona_selection_reason?: string;
+  };
   update_setup: SetupUpdate & { meeting_id: string };
   open_round: { meeting_id: string; deadline?: Deadline } & (
     { round: 'R0' | 'P' | 'R1' } | { mention: { seat_id: string; text: string } }

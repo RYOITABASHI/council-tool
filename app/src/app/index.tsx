@@ -98,7 +98,8 @@ function SessionRow({ meeting, source, preview, roster, seenAt, unreadCount }: {
   const timestamp = meetingDate(updatedAt);
   const hasNew = seenAt !== undefined && Date.parse(updatedAt) > seenAt;
   const awaitingApproval = meeting.meeting_state === 'AWAITING_APPROVAL';
-  const seatPreview = meeting.seat_ids.join('・');
+  const seatIds = meeting.real_seat_ids ?? meeting.seat_ids;
+  const seatPreview = seatIds.join('・');
   const newCount = hasNew ? Math.max(1, unreadCount ?? 0) : 0;
 
   return (
@@ -109,7 +110,7 @@ function SessionRow({ meeting, source, preview, roster, seenAt, unreadCount }: {
       style={({ pressed }) => [styles.row, {
         backgroundColor: pressed ? colors.pressed : colors.listSurface, borderBottomColor: colors.border,
       }]}>
-      <GroupAvatar seatIds={meeting.seat_ids} roster={roster} />
+      <GroupAvatar seatIds={seatIds} roster={roster} />
       <View style={styles.details}>
         <View style={styles.line}>
           <Text numberOfLines={1} style={[ui.body, styles.lineText, styles.topic]}>{meeting.topic}</Text>

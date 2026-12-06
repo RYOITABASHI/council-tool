@@ -9,7 +9,7 @@ import { formatTime, useTheme } from '../components/styles';
 import { loadFixtureMeeting } from '../fixtures';
 import { receptionRowsForRound, supersededInfo } from '../model';
 import { loadSettings } from '../storage';
-import { isPacketKind } from '../types';
+import { compareRounds, isPacketKind } from '../types';
 import type { MeetingData, MissingRecord, PacketBodies, PacketEntry, PacketKind, Round } from '../types';
 
 const kindLabels: Record<PacketKind, string> = {
@@ -64,8 +64,9 @@ function PacketLog({ data, entry }: { data: MeetingData; entry: PacketEntry }) {
   )?.old_packet_id;
   const successor = supersededBy.get(packet_id);
   const receptionRound = round ?? data.state.reception_table.reduce<Round | undefined>((latest, row) =>
-    !latest || Number(row.round.slice(1)) > Number(latest.slice(1)) ? row.round : latest, undefined);
+    !latest || compareRounds(row.round, latest) > 0 ? row.round : latest, undefined);
   const rows = receptionRound ? receptionRowsForRound(data.state, receptionRound) : [];
+  const label = round === 'P' && kind === 'answer' ? '視点提示（投票権なし）' : kindLabels[kind];
   const body = packet.body;
   const statement = 'text' in body ? body.text : 'body' in body ? body.body : '';
   const claims = ('claims' in body ? body.claims : undefined)?.filter(
@@ -83,7 +84,7 @@ function PacketLog({ data, entry }: { data: MeetingData; entry: PacketEntry }) {
           <SeatRosterProvider seats={data.state.seats}><SeatAvatar seat={seat} /></SeatRosterProvider>
           <View style={styles.seatInfo}>
             <Text style={ui.title}>{seat}</Text>
-            <Text style={ui.muted}>{[round, kindLabels[kind], formatTime(created_at)].filter(Boolean).join(' ・ ')}</Text>
+            <Text style={ui.muted}>{[round, label, formatTime(created_at)].filter(Boolean).join(' ・ ')}</Text>
           </View>
         </View>
         {rows.length > 0 && (

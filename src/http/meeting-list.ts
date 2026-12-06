@@ -1,7 +1,7 @@
 import { closeSync, constants, fstatSync, openSync, statSync } from 'node:fs';
 import { compare, iso, parseAbsolute } from '../core/clock.js';
 import type { Meeting } from '../core/model.js';
-import { MEETING_STATES } from '../core/types.js';
+import { MEETING_STATES, seatClass } from '../core/types.js';
 import { entryName, ManifestFile, revisionGeneration, sameIdentity, StoreFiles } from '../store/files.js';
 import { flock, trustedPacket } from '../store/index.js';
 import type { Checkpoint } from '../store/index.js';
@@ -50,6 +50,7 @@ function readSummary(files: StoreFiles, manifest: Manifest, id: string, revision
       if (typeof seat?.seat_id !== 'string' || !seat.seat_id) throw new Error('Invalid meeting seat');
       return seat.seat_id;
     });
+    const realSeatIds = meeting.setup.seats.filter(seat => seatClass(seat) === 'real').map(seat => seat.seat_id);
     const packets = files.inDirectory(dir, 'packets', packetDir => meeting.packets.map(({ packet_id, packet_digest }, index) => {
       const read = files.readPacketOrQuarantine<unknown>(packetDir, entryName(packet_id) + '.json', packet_digest);
       const packet = 'value' in read ? trustedPacket(read.value, id, packet_id) : undefined;
@@ -96,6 +97,7 @@ function readSummary(files: StoreFiles, manifest: Manifest, id: string, revision
       summary: {
         meeting_id: id, topic: meeting.topic, meeting_state: meeting.state,
         created_at: created.value, updated_at: updated.value, seat_ids,
+        ...(realSeatIds.length === seat_ids.length ? {} : { real_seat_ids: realSeatIds }),
       },
     };
   });

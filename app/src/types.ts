@@ -1,12 +1,50 @@
-export type Round = `R${number}`;
+export type Round = `R${number}` | 'P';
+
+function roundOrder(round: Round): number {
+  return round === 'P' ? 0.5 : Number(round.slice(1));
+}
+
+export function compareRounds(first: Round, second: Round): number {
+  return roundOrder(first) - roundOrder(second);
+}
+
+type SeatIdentity = {
+  seat_id: string;
+  seat_class?: 'real' | 'perspective' | 'critic';
+  persona_id?: string;
+};
+
+export function realSeatIds(seats: readonly SeatIdentity[]): string[] {
+  return seats.filter(seat => seat.seat_class === 'real' ||
+    (seat.seat_class === undefined && seat.persona_id === undefined)).map(seat => seat.seat_id);
+}
 export type MeetingState = 'CREATED' | 'OPEN' | 'BARRIER' | 'GATE' | 'SYNTHESIZING' |
   'AWAITING_APPROVAL' | 'APPROVED' | 'REJECTED';
 
 export type SeatKind = 'codex-cli' | 'claude-code-cli' | 'api' | 'local';
 
+export interface PersonaMetadata {
+  id: string;
+  name: string;
+  description: string;
+  tags: string[];
+  blind_spot: string;
+}
+
+export interface CreateRealSeat {
+  seat_id: string;
+  kind: SeatKind;
+}
+
+export type CreateMeetingSeat = CreateRealSeat | (CreateRealSeat & {
+  seat_class: 'perspective';
+  persona_id: string;
+});
+
 export interface CreateMeetingRequest {
   topic: string;
-  seats: { seat_id: string; kind: SeatKind }[];
+  seats: CreateMeetingSeat[];
+  persona_selection_reason?: string;
 }
 
 export interface CreateMeetingResponse {
@@ -41,6 +79,7 @@ export interface MeetingSummary {
   created_at: string;
   updated_at: string;
   seat_ids: string[];
+  real_seat_ids?: string[];
 }
 
 export interface RoundState {
@@ -67,8 +106,7 @@ export interface GetStateResponse {
   timeout_exceeded: boolean;
   reopens: unknown | null;
   setup_version: number;
-  seats: {
-    seat_id: string;
+  seats: (SeatIdentity & {
     connection: 'cli' | 'api' | 'web' | 'local';
     quota: number;
     role?: string;
@@ -79,7 +117,7 @@ export interface GetStateResponse {
     optional: boolean;
     seat_specific_materials?: { id: string }[];
     seat_specific_materials_count?: number;
-  }[];
+  })[];
 }
 
 export interface AnswerBody {

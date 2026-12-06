@@ -1,6 +1,6 @@
 import type {
   ApproveDecision, CliSeatKinds, CreateMeetingRequest, CreateMeetingResponse, GetPacketsResponse, GetStateResponse,
-  MeetingData, MeetingSummary, MentionRequest, MentionResponse, PairingClaim, RunnerPhase, RunnerState,
+  MeetingData, MeetingSummary, MentionRequest, MentionResponse, PairingClaim, PersonaMetadata, RunnerPhase, RunnerState,
 } from './types';
 
 export type FacadeErrorKind = 'unreachable' | 'unauthorized' | 'not_found' | 'http';
@@ -95,7 +95,9 @@ function isMeetingSummary(item: unknown): boolean {
   return isObject(item) && typeof item.meeting_id === 'string' && typeof item.topic === 'string' &&
     typeof item.meeting_state === 'string' && typeof item.created_at === 'string' &&
     (item.updated_at == null || typeof item.updated_at === 'string') &&
-    Array.isArray(item.seat_ids) && item.seat_ids.every(seat => typeof seat === 'string');
+    Array.isArray(item.seat_ids) && item.seat_ids.every(seat => typeof seat === 'string') &&
+    (item.real_seat_ids === undefined || (Array.isArray(item.real_seat_ids) &&
+      item.real_seat_ids.every(seat => typeof seat === 'string')));
 }
 
 const runnerPhases = new Set<unknown>([
@@ -133,6 +135,19 @@ function meetingUrl(baseUrl: string, meetingId: string): string {
 export function fetchMeetings(baseUrl: string, token: string): Promise<MeetingSummary[]> {
   return withDeadline(signal => request<MeetingSummary[]>(
     meetingsUrl(baseUrl), token, signal, data => Array.isArray(data) && data.every(isMeetingSummary),
+  ));
+}
+
+function isPersonaMetadata(item: unknown): item is PersonaMetadata {
+  return isObject(item) && typeof item.id === 'string' && typeof item.name === 'string' &&
+    typeof item.description === 'string' && typeof item.blind_spot === 'string' &&
+    Array.isArray(item.tags) && item.tags.every(tag => typeof tag === 'string');
+}
+
+export function fetchPersonas(baseUrl: string, token: string): Promise<PersonaMetadata[]> {
+  const url = `${baseUrl.trim().replace(/\/+$/, '')}/personas`;
+  return withDeadline(signal => request<PersonaMetadata[]>(
+    url, token, signal, data => Array.isArray(data) && data.every(isPersonaMetadata),
   ));
 }
 

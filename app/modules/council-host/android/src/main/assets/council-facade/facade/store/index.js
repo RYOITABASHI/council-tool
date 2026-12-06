@@ -657,6 +657,7 @@ function legacyReopenConsistent(parent, child) {
 const legacyRevisionRules = {
     id: (a, b) => a.id === b.id,
     topic: (a, b) => a.topic === b.topic,
+    persona_selection_reason: (a, b) => a.persona_selection_reason === b.persona_selection_reason,
     convener: (a, b) => a.convener === b.convener,
     convenerHuman: (a, b) => a.convenerHuman === b.convenerHuman,
     reopens: (a, b) => a.reopens === b.reopens,
@@ -689,7 +690,7 @@ const legacyRevisionRules = {
 };
 function legacyRevisionFieldsKnown(revision) {
     return Object.keys(revision).every(key => Object.hasOwn(legacyRevisionRules, key)) &&
-        Object.keys(legacyRevisionRules).every(key => key === 'generation' || key === 'rejectionReason' ||
+        Object.keys(legacyRevisionRules).every(key => key === 'generation' || key === 'rejectionReason' || key === 'persona_selection_reason' ||
             Object.hasOwn(revision, key));
 }
 function legacyStateMatches(revision, readPacket) {

@@ -75,7 +75,8 @@ const synthesisBody = shape({
 }, { unverified_items: Array.isArray, missing_records: Array.isArray, reception_summary: () => true });
 const checks: Record<Operation, Check> = {
   create_meeting: shape({ topic: string, chair: shape({ principal: string }, chair),
-    seats: array(shape({ seat_id: seatId, principal: string, connection: seat.connection }, seat)) }, setup),
+    seats: array(shape({ seat_id: seatId, principal: string, connection: seat.connection }, seat)) },
+    { ...setup, persona_selection_reason: string }),
   update_setup: shape(meeting, { ...setup, chair: shape({}, chair), seats: array(shape({ seat_id: seatId }, seat)) }),
   open_round: v => shape({ ...meeting, round: oneOf('R0', 'P', 'R1') }, { deadline })(v) ||
     shape({ ...meeting, mention: shape({ seat_id: seatId, text: v => string(v) && !blank(v) }) }, { deadline })(v),

@@ -841,3 +841,71 @@ test('waives an unavailable remote seat and continues to chair approval', async 
     await new Promise<void>(resolve => configured.close(() => resolve()));
   }
 }, 180_000);
+
+test('serves only public persona registry metadata to authorized clients', async () => {
+  expect((await getResponse('/personas')).status).toBe(401);
+  const { status, body } = await getResponse<Record<string, unknown>[]>('/personas', authorization);
+  expect(status).toBe(200);
+  expect(body).toHaveLength(7);
+  for (const persona of body) {
+    expect(persona).toEqual({
+      id: expect.any(String), name: expect.any(String), description: expect.any(String),
+      tags: expect.any(Array), blind_spot: expect.any(String), verification_note: expect.any(String),
+    });
+  }
+});
+
+const perspectiveSeat = (id: string) => ({
+  seat_id: id, kind: 'codex-cli', seat_class: 'perspective', persona_id: id,
+});
+
+test('persists the HTTP selection reason and perspective seats across facade instances', async () => {
+  const isolatedHome = await mkdtemp(join(tmpdir(), 'council-http-summon-'));
+  const env = { ...httpEnv, COUNCIL_HOME: isolatedHome };
+  const writer = createConfiguredHttpServer(env);
+  const reason = 'Compare adoption and execution blind spots.';
+  try {
+    const created = await getResponse<{ meeting_id: string }>('/meetings', authorization, 'POST', writer, {
+      topic: 'Evaluate the rollout', persona_selection_reason: reason,
+      seats: [codexSeat, perspectiveSeat('jobs'), perspectiveSeat('toyota')],
+    });
+    expect(created.status).toBe(201);
+    await new Promise<void>(resolve => writer.close(() => resolve()));
+    const reader = createConfiguredHttpServer(env);
+    try {
+      const list = await getResponse('/meetings', authorization, 'GET', reader);
+      expect(list.body).toEqual([expect.objectContaining({
+        meeting_id: created.body.meeting_id,
+        seat_ids: ['reviewer', 'jobs', 'toyota'],
+        real_seat_ids: ['reviewer'],
+      })]);
+      const state = await getResponse(`/meetings/${created.body.meeting_id}/state`, authorization, 'GET', reader);
+      expect(state.status).toBe(200);
+      expect(state.body).toMatchObject({
+        persona_selection_reason: reason, seats: [
+          { seat_id: 'reviewer', seat_class: 'real' },
+          { seat_id: 'jobs', seat_class: 'perspective', persona_id: 'jobs' },
+          { seat_id: 'toyota', seat_class: 'perspective', persona_id: 'toyota' },
+        ],
+      });
+    } finally {
+      await new Promise<void>(resolve => reader.close(() => resolve()));
+    }
+  } finally {
+    await new Promise<void>(resolve => writer.close(() => resolve()));
+    await rm(isolatedHome, { recursive: true, force: true });
+  }
+});
+
+test('rejects an unknown persona, excess perspective seats and malformed selection reasons', async () => {
+  for (const seats of [
+    [codexSeat, perspectiveSeat('unknown'), perspectiveSeat('jobs')],
+    [codexSeat, ...['jobs', 'toyota', 'ochiai', 'narita'].map(perspectiveSeat)],
+  ]) {
+    expect((await post('/meetings', { topic: 'Topic', seats })).status).toBe(400);
+  }
+  expect((await post('/meetings', {
+    topic: 'Topic', seats: [codexSeat, perspectiveSeat('jobs'), perspectiveSeat('toyota')],
+    persona_selection_reason: 123,
+  })).status).toBe(400);
+});

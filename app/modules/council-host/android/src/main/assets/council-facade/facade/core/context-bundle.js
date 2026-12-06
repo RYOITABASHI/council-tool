@@ -14,8 +14,14 @@ function nextStep(state) {
         return { step: 'round', round: round.round, seats, directed, waive };
     }
     if (state.meeting_state === 'GATE' && round?.phase === 'frozen') {
-        if (round.round === 'R0')
-            return { step: 'open_r1', seats: state.seats };
+        if (round.round === 'R0') {
+            const perspectives = state.seats.filter(seat => seat.seat_class !== 'real');
+            if (perspectives.length)
+                return { step: 'open_p', seats: perspectives };
+        }
+        if (round.round === 'R0' || round.round === 'P') {
+            return { step: 'open_r1', seats: state.seats.filter(seat => seat.seat_class === 'real') };
+        }
         if (round.round === 'R1' && state.r1Gate === null)
             return { step: 'gate', seats: [] };
     }

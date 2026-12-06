@@ -14,6 +14,7 @@ export function getState(m: Meeting, principal: string, human: boolean) {
   return {
     meeting_state: m.state, round_states: m.rounds.map(r => r.state),
     reception_table: m.rounds.flatMap(r => r.rows), timeout_exceeded: m.timeoutExceeded,
+    ...(m.persona_selection_reason === undefined ? {} : { persona_selection_reason: m.persona_selection_reason }),
     reopens: m.reopens, setup_version: m.setupVersion,
     seats: m.setup.seats.map(s => {
       const sharing_policy = policy(s);

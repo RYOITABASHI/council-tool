@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { packetSha } from '../packet/index.js';
 import { compare, instant, iso, packetTimestamp, parseAbsolute, seconds } from './clock.js';
 import { answer } from './model.js';
+import { seatClass } from './types.js';
 import { blank, fail, requireArgument } from './validation.js';
 export const currentRound = (m) => m.rounds.at(-1);
 export const findRound = (m, round) => m.rounds.find(r => r.state.round === round);
@@ -10,7 +11,8 @@ export const findSeat = (m, id) => m.setup.seats.find(s => s.seat_id === id);
 export const findRow = (r, id) => r?.rows.find(row => row.seat_id === id);
 export const open = (m, r) => m.state === 'OPEN' && r !== undefined && r === currentRound(m);
 export const pending = (row) => row?.state === 'pending' || row?.state === 'transcribed_pending_attest';
-export const initialReceptionRows = (setup, round) => setup.seats.map(({ seat_id }) => ({
+export const initialReceptionRows = (setup, round, directedSeatId) => setup.seats.filter(seat => seat.seat_id === directedSeatId || (seatClass(seat) !== 'real') === (round === 'P'))
+    .map(({ seat_id }) => ({
     seat_id, round, state: 'pending', reason: null, current_packet_id: null, invalidated_packet_id: null,
 }));
 export const bound = (seat, id) => !!seat && (seat.principal === id || !!seat.driver_principals?.includes(id));
@@ -143,11 +145,12 @@ export function startRound(m, round, override, now, position, directedSeatId) {
         deadline_at = config.at;
     }
     const r = {
-        state: { round, phase: 'open', opened_at: iso(now.wall), deadline_at, quorum: settings?.quorum ?? m.setup.quorum ?? null },
+        state: { round, phase: 'open', opened_at: iso(now.wall), deadline_at,
+            quorum: round === 'P' ? null : settings?.quorum ?? m.setup.quorum ?? null },
         ...(directedSeatId === undefined ? {} : { directedSeatId }),
         deadline, relativeSeconds: config?.kind === 'relative' ? config.seconds : null, swept: false, sweepOrder: position,
         summary: null,
-        rows: initialReceptionRows(m.setup, round),
+        rows: initialReceptionRows(m.setup, round, directedSeatId),
     };
     m.rounds.push(r);
     m.state = 'OPEN';

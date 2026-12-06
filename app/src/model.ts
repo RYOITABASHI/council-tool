@@ -1,4 +1,4 @@
-import { isPacketKind } from './types';
+import { compareRounds, isPacketKind } from './types';
 import type { GetPacketsResponse, GetStateResponse, PacketEntry, Round, RoundState } from './types';
 
 export type MessageEntry = PacketEntry<'answer' | 'critique' | 'flash' | 'note'>;
@@ -50,7 +50,7 @@ export function groupByRound(state: GetStateResponse, packets: GetPacketsRespons
   }
 
   const sections: RoundGroup[] = [];
-  for (const round of [...rounds].sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)))) {
+  for (const round of [...rounds].sort(compareRounds)) {
     const roundState = state.round_states.find(candidate => candidate.round === round);
     const roundEntries = entries.filter(entry => entry.packet.header.round === round);
 
