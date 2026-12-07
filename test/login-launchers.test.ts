@@ -9,7 +9,7 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import { runCliProcess } from '../src/drivers/index.js';
 import { resolveCliConfigs } from '../src/http/cli-config.js';
 
-const assets = new URL('../../app/modules/council-host/android/src/main/assets/council-facade/', import.meta.url);
+const assets = new URL('../app/modules/council-host/android/src/main/assets/council-facade/', import.meta.url);
 const asset = (name: string) => fileURLToPath(new URL(name, assets));
 let dir: string;
 let proxy: string;

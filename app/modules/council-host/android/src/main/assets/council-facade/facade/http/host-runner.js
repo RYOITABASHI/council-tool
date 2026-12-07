@@ -23,21 +23,26 @@ export class HostRunner {
     principal;
     execute;
     cliConfigs;
+    options;
     active = new Set();
     deleting = new Set();
     states = new Map();
     lastErrors = new Map();
-    constructor(getCore, principal, execute = runCli, cliConfigs = {}) {
+    constructor(getCore, principal, execute = runCli, cliConfigs = {}, options = {}) {
         this.getCore = getCore;
         this.principal = principal;
         this.execute = execute;
         this.cliConfigs = cliConfigs;
+        this.options = options;
     }
     cliConfig(kind) {
         return this.cliConfigs[kind] ?? { kind };
     }
-    async status(meeting_id) {
-        const state = await this.getCore().get_state(this.principal, { meeting_id });
+    hasStatus(meeting_id) {
+        return this.states.has(meeting_id);
+    }
+    async status(meeting_id, snapshot) {
+        const state = snapshot ?? await this.getCore().get_state(this.principal, { meeting_id });
         return this.classify(meeting_id, state);
     }
     async deleteMeeting(meeting_id) {
@@ -93,7 +98,10 @@ export class HostRunner {
             const state = await core.get_state(this.principal, { meeting_id });
             if (state.meeting_state !== 'CREATED')
                 stateConflict(state.meeting_state);
-            state.seats.forEach(cliSeat);
+            state.seats.forEach(seat => {
+                cliSeat(seat);
+                this.options.seatPromptPrefix?.(seat);
+            });
             await core.open_round(this.principal, { meeting_id, round: 'R0' });
             return () => this.continueRun(meeting_id);
         });
@@ -180,6 +188,9 @@ export class HostRunner {
             switch (plan.step) {
                 case 'complete':
                     return;
+                case 'open_p':
+                    await core.open_round(this.principal, { meeting_id, round: 'P' });
+                    break;
                 case 'open_r1':
                     await core.open_round(this.principal, { meeting_id, round: 'R1' });
                     break;
@@ -231,8 +242,13 @@ export class HostRunner {
                 throw new RunnerError('internal_error: driver requested an unsupported council operation');
             };
             const seatPrompt = formatSeatPrompt(assignment, input.packets);
-            const prompt = input.mentionText === undefined ? seatPrompt :
+            const body = input.mentionText === undefined ? seatPrompt :
                 `Direct request from the human to @${seat_id}. Answer this request:\n${input.mentionText}\n\n${seatPrompt}`;
+            const seat = ready.seats.find(candidate => candidate.seat_id === seat_id);
+            const prefix = round === 'R1' && ready.round_states.some(roundState => roundState.round === 'P')
+                ? 'R0 の初期見解から変更した点とその理由を明記してください。変更がない場合はその旨を明記してください。'
+                : this.options.seatPromptPrefix?.(seat);
+            const prompt = prefix ? `${prefix}\n\n${body}` : body;
             try {
                 await runCliSeat({ ...assignment, prompt }, this.cliConfig(kind), submit, this.execute);
             }
@@ -269,16 +285,14 @@ export class HostRunner {
         return this.chairStep(meeting_id, 'synthesis', synthesisInstructions, synthesisArgs, args => this.getCore().synthesize(this.principal, args));
     }
     async chairStep(meeting_id, stage, instructions, parse, submit) {
-        const { new_packets } = await this.getCore().get_packets(this.principal, {
-            meeting_id, view: 'oversight', caller_seat_id: 'chair',
-        });
+        const new_packets = await this.getCore().getSynthesisPackets(this.principal, { meeting_id });
         const packets = JSON.stringify(new_packets, null, 2);
         let reason = '';
         for (let attempt = 0; attempt < 2; attempt++) {
             const retry = reason ? `\nThe previous output was rejected. ${reason} Return corrected JSON only.` : '';
             let output;
             try {
-                output = await this.execute(this.cliConfig('codex'), `${instructions}${retry}\n\n${packets}`);
+                output = await this.execute(this.cliConfig(this.options.chairKind ?? 'codex'), `${instructions}${retry}\n\n${packets}`);
             }
             catch (error) {
                 if (error instanceof CliExecutionError) {

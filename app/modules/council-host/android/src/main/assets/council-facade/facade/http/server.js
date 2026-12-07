@@ -3,6 +3,8 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { personaSeatPrompt } from '../core/persona-prompt.js';
+import { loadPersonaRegistry } from '../core/personas.js';
 import { blank, record, requireArgument, validate } from '../core/validation.js';
 import { createSeatExecutor } from '../drivers/remote.js';
 import { assertCliCommandsResolvable, cliSeatKindAvailability, createExecutorHealthCache, resolveCliConfigs } from './cli-config.js';
@@ -41,21 +43,33 @@ async function readJson(request, allowEmpty = false) {
     requireArgument(record(body));
     return body;
 }
-function createArgs(body, principal) {
-    const { topic, seats } = body;
-    requireArgument(Object.keys(body).length === 2 && typeof topic === 'string' && !blank(topic) &&
+function createArgs(body, principal, getPersona) {
+    const { topic, seats, persona_selection_reason, ...unknownFields } = body;
+    requireArgument(Object.keys(unknownFields).length === 0 && typeof topic === 'string' && !blank(topic) &&
         Array.isArray(seats) && seats.length > 0);
     const configuredSeats = seats.map(seat => {
-        requireArgument(record(seat) && Object.keys(seat).length === 2 && typeof seat.seat_id === 'string');
-        const { seat_id, kind } = seat;
+        requireArgument(record(seat));
+        const { seat_id, kind, seat_class, persona_id, ...unknownSeatFields } = seat;
+        requireArgument(Object.keys(unknownSeatFields).length === 0 && typeof seat_id === 'string');
         requireArgument(isCliSeatKind(kind) || kind === 'api' || kind === 'local');
-        return {
+        const driver = {
             seat_id, principal: `agent:${seat_id}`, driver_principals: [principal],
             connection: isCliSeatKind(kind) ? 'cli' : kind, role: kind,
         };
+        if (seat_class === undefined && persona_id === undefined)
+            return driver;
+        requireArgument(seat_class === 'perspective' && typeof persona_id === 'string');
+        getPersona(persona_id);
+        return { ...driver, seat_class, persona_id };
     });
+    const perspectiveCount = configuredSeats.filter(seat => 'persona_id' in seat).length;
+    requireArgument(perspectiveCount === 0 || (perspectiveCount >= 2 && perspectiveCount <= 3 &&
+        perspectiveCount < configuredSeats.length));
+    requireArgument(persona_selection_reason === undefined ||
+        (perspectiveCount > 0 && typeof persona_selection_reason === 'string'));
     const args = validate('create_meeting', {
         topic, chair: { principal }, human_participants: [principal], seats: configuredSeats,
+        ...(persona_selection_reason === undefined ? {} : { persona_selection_reason }),
     });
     if (configuredSeats.some(seat => seat.connection !== 'cli'))
         throw { code: 'seat_kind_unavailable' };
@@ -69,7 +83,16 @@ export function createConfiguredHttpServer(env = process.env, options = {}) {
     const views = createMeetingViews(env);
     const cliConfigs = resolveCliConfigs(env);
     const executorHealth = createExecutorHealthCache(env);
-    const runner = new HostRunner(views.getCore, views.principal, options.runCli ?? createSeatExecutor(env), cliConfigs);
+    let personas;
+    const getPersonas = () => personas ??= loadPersonaRegistry(env.COUNCIL_PERSONAS_DIR);
+    const getPersona = (id) => {
+        const persona = getPersonas().get(id);
+        requireArgument(persona !== undefined);
+        return persona;
+    };
+    const runner = new HostRunner(views.getCore, views.principal, options.runCli ?? createSeatExecutor(env), cliConfigs, {
+        seatPromptPrefix: personaSeatPrompt(getPersona),
+    });
     const pairing = createPairing(env, token);
     const server = createServer(async (request, response) => {
         const path = request.url?.split('?', 1)[0] ?? '';
@@ -92,11 +115,15 @@ export function createConfiguredHttpServer(env = process.env, options = {}) {
             return sendJson(response, 401, { code: 'unauthorized' });
         }
         try {
+            if (path === '/personas' && request.method === 'GET') {
+                const metadata = [...getPersonas().values()].map(({ id, name, description, tags, blind_spot, verification_note }) => ({ id, name, description, tags, blind_spot, verification_note }));
+                return sendJson(response, 200, metadata);
+            }
             if (path === '/meetings') {
                 if (request.method === 'GET')
                     return sendJson(response, 200, views.list());
                 if (request.method === 'POST') {
-                    const args = createArgs(await readJson(request), views.principal);
+                    const args = createArgs(await readJson(request), views.principal, getPersona);
                     const { meeting_id } = await views.getCore().create_meeting(views.principal, args);
                     return sendJson(response, 201, { meeting_id });
                 }

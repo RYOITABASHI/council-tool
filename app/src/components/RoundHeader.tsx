@@ -25,6 +25,7 @@ export function reasonLabel(code: string): string {
 
 /** What each round is for: R0 first answers, R1 mutual critique, R2 reconsideration, later rounds extra. */
 export function roundPurpose(round: Round): string {
+  if (round === 'P') return '視点提示（投票権なし）';
   if (round === 'R0') return '初回回答';
   if (round === 'R1') return '相互批評';
   if (round === 'R2') return '再検討';

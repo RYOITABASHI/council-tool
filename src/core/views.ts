@@ -6,12 +6,15 @@ import { anySeat, audit, bound, currentRound, findPacket, findRound, findSeat, f
 import { answer } from './model.js';
 import type { Meeting, Operations, StoredPacket } from './model.js';
 import type { Round } from './types.js';
+import { seatClass } from './types.js';
 import { fail } from './validation.js';
 
 export function getState(m: Meeting, principal: string, human: boolean) {
+  const nonRealSeats = m.setup.seats.filter(seat => seatClass(seat) !== 'real');
   return {
     meeting_state: m.state, round_states: m.rounds.map(r => r.state),
     reception_table: m.rounds.flatMap(r => r.rows), timeout_exceeded: m.timeoutExceeded,
+    ...(m.persona_selection_reason === undefined ? {} : { persona_selection_reason: m.persona_selection_reason }),
     reopens: m.reopens, setup_version: m.setupVersion,
     seats: m.setup.seats.map(s => {
       const sharing_policy = policy(s);
@@ -19,12 +22,27 @@ export function getState(m: Meeting, principal: string, human: boolean) {
       const canRead = human || m.setup.chair.principal === principal || bound(s, principal);
       return {
         seat_id: s.seat_id, connection: s.connection, quota: s.quota,
+        seat_class: seatClass(s),
+        ...(s.persona_id === undefined ? {} : { persona_id: s.persona_id }),
         ...(s.role === undefined ? {} : { role: s.role }),
         shared_materials: s.shared_materials ?? [], sharing_policy, tool_access: s.tool_access ?? 'none',
         flash: s.flash ?? false, optional: s.optional ?? false,
         ...(canRead ? { seat_specific_materials: items.map(({ id }) => ({ id, sharing_policy })) } :
           { seat_specific_materials_count: items.length }),
       };
+    }),
+    ...(nonRealSeats.length === 0 ? {} : {
+      perspective_contributions: m.packets.flatMap(p => {
+        const body = answer(p);
+        const { seat_id, round, packet_id } = p.packet.header;
+        const seat = nonRealSeats.find(seat => seat.seat_id === seat_id);
+        if (!seat || !body || !frozenAnswer(m, p) || !packetIntact(p)) return [];
+        return [{
+          seat_id: seat.seat_id, seat_class: seatClass(seat), round, packet_id,
+          ...(seat.persona_id === undefined ? {} : { persona_id: seat.persona_id }),
+          ...body,
+        }];
+      }),
     }),
   };
 }
@@ -106,7 +124,10 @@ export function inputPacketAllowed(m: Meeting, p: StoredPacket, seatId: string):
   if (p.heldFor && findRound(m, p.heldFor)?.state.phase !== 'frozen') return false;
   if (kind === 'agenda') return p.version === 'current';
   if (answer(p)) {
-    return seat_id === seatId || (frozenAnswer(m, p) && (round !== 'R0' || !!findRound(m, 'R1')));
+    const target = findSeat(m, seatId);
+    const perspectiveRound = target !== undefined && seatClass(target) !== 'real' && findRound(m, 'P') !== undefined;
+    return seat_id === seatId ||
+      (frozenAnswer(m, p) && (round !== 'R0' || !!findRound(m, 'R1') || perspectiveRound));
   }
   if (p.attest) {
     const target = findPacket(m, p.attest.target_packet_id);
@@ -116,11 +137,13 @@ export function inputPacketAllowed(m: Meeting, p: StoredPacket, seatId: string):
 }
 
 export function seatPacketHistory(m: Meeting, seatId: string, through: Round) {
-  const lastRound = Number(through.slice(1));
+  // Keep the numbered rounds' ordering, with the perspective round between R0 and R1.
+  const order = (round: Round) => round === 'P' ? 0.5 : Number(round.slice(1));
+  const lastRound = order(through);
   return m.packets.filter(p => {
     const { round } = p.packet.header;
-    return (round === null || Number(round.slice(1)) <= lastRound) &&
-      (!p.heldFor || Number(p.heldFor.slice(1)) <= lastRound) &&
+    return (round === null || order(round) <= lastRound) &&
+      (!p.heldFor || order(p.heldFor) <= lastRound) &&
       inputPacketAllowed(m, p, seatId) && packetIntact(p);
   }).map(p => ({ packet: envelopePacket(p), ...noteFields(m, p) }));
 }

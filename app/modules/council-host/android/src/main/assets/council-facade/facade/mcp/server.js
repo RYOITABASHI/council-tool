@@ -5,8 +5,14 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError, } from '@modelcontextprotocol/sdk/types.js';
 import { createCore } from '../core/index.js';
+import { loadPersonaRegistry } from '../core/personas.js';
+import { personaSeatPrompt } from '../core/persona-prompt.js';
 import { ERROR_CODES } from '../core/types.js';
-import { councilTools, inputSchemas } from './tools.js';
+import { blank, fail, requireArgument, validate } from '../core/validation.js';
+import { CLI_PRESETS } from '../drivers/index.js';
+import { resolveCliConfigs } from '../http/cli-config.js';
+import { HostRunner } from '../http/host-runner.js';
+import { councilTools, inputSchemas, runMeetingTool } from './tools.js';
 function isCouncilError(value) {
     return typeof value === 'object' && value !== null && 'code' in value
         && ERROR_CODES.some(code => code === value.code);
@@ -21,19 +27,23 @@ function toolResult(payload, isError = false) {
 function errorResult({ code, detail }) {
     return toolResult({ code, ...(detail === undefined ? {} : { detail }) }, true);
 }
-export function createMcpServer(dispatch, principal) {
+export function createMcpServer(dispatch, principal, runMeeting) {
     const server = new Server({ name: 'council-tool', version: '0.1.0' }, {
         capabilities: { tools: {} },
     });
-    server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: councilTools }));
+    server.setRequestHandler(ListToolsRequestSchema, () => ({
+        tools: runMeeting ? [...councilTools, runMeetingTool] : councilTools,
+    }));
     server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
         const prefix = 'council.';
         const operation = params.name.slice(prefix.length);
-        if (!params.name.startsWith(prefix) || !Object.hasOwn(inputSchemas, operation)) {
+        const run = params.name === runMeetingTool.name ? runMeeting : undefined;
+        if (!run && (!params.name.startsWith(prefix) || !Object.hasOwn(inputSchemas, operation))) {
             throw new McpError(ErrorCode.InvalidParams, 'Unknown council tool');
         }
         try {
-            const result = await dispatch(operation, params.arguments ?? {}, principal);
+            const args = params.arguments ?? {};
+            const result = await (run ? run(args) : dispatch(operation, args, principal));
             return isCouncilError(result) ? errorResult(result) : toolResult(result);
         }
         catch (error) {
@@ -45,14 +55,74 @@ export function createMcpServer(dispatch, principal) {
     });
     return server;
 }
-export function createConfiguredMcpServer(env = process.env) {
+export function createConfiguredMcpServer(env = process.env, options = {}) {
     const principal = env.COUNCIL_PRINCIPAL;
     if (!principal?.trim())
         throw new Error('COUNCIL_PRINCIPAL must be set');
     const home = resolve(env.COUNCIL_HOME ?? join(homedir(), '.council-tool'));
     const humans = new Set((env.COUNCIL_HUMAN_PRINCIPALS ?? '').split(',').map(id => id.trim()).filter(Boolean));
+    const personas = loadPersonaRegistry(env.COUNCIL_PERSONAS_DIR);
+    const cliConfigs = resolveCliConfigs(env);
+    const chairKind = env.COUNCIL_CHAIR_DRIVER ?? 'codex';
+    if (chairKind !== 'codex' && chairKind !== 'claude') {
+        throw new Error('COUNCIL_CHAIR_DRIVER must be codex or claude');
+    }
+    for (const config of Object.values(cliConfigs))
+        config.env = env;
+    if (!env.COUNCIL_CLAUDE_ARGS?.trim()) {
+        cliConfigs.claude.args = [
+            ...(cliConfigs.claude.args ?? CLI_PRESETS.claude.args),
+            '--no-session-persistence', '--tools', '', '--setting-sources', '',
+            '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+        ];
+    }
+    if (!cliConfigs.codex.args) {
+        cliConfigs.codex.args = ['exec', '--skip-git-repo-check', '--ephemeral', '--sandbox', 'read-only', '-'];
+    }
     const core = createCore({ home, isHuman: id => humans.has(id) });
-    const server = createMcpServer(core.dispatch, principal);
+    const getPersona = (persona_id) => {
+        const persona = personas.get(persona_id);
+        if (!persona)
+            fail('invalid_argument', { persona_id });
+        return persona;
+    };
+    const runner = new HostRunner(() => core, principal, options.runCli, cliConfigs, {
+        chairKind,
+        seatPromptPrefix: personaSeatPrompt(getPersona),
+    });
+    const dispatch = async (operation, args, caller) => {
+        if (operation === 'create_meeting' || operation === 'update_setup') {
+            const setup = validate(operation, args);
+            for (const { persona_id } of setup.seats ?? []) {
+                if (persona_id !== undefined)
+                    getPersona(persona_id);
+            }
+        }
+        if (operation === 'get_state') {
+            const state = await core.get_state(caller, args);
+            const { meeting_id } = validate('get_state', args);
+            if (!runner.hasStatus(meeting_id) && state.seats.every(seat => seat.seat_class === 'real'))
+                return state;
+            return { ...state, runner: await runner.status(meeting_id, state) };
+        }
+        return core.dispatch(operation, args, caller);
+    };
+    const server = createMcpServer(dispatch, principal, async (args) => {
+        const { meeting_id } = args;
+        requireArgument(Object.keys(args).length === 1 && typeof meeting_id === 'string' && !blank(meeting_id));
+        const state = await core.getRunnerState(principal, { meeting_id });
+        try {
+            const started = state.meeting_state === 'CREATED' ? await runner.start(meeting_id) : await runner.resume(meeting_id);
+            return { status: 'ok', runner: started };
+        }
+        catch (error) {
+            if (typeof error === 'object' && error !== null && 'code' in error &&
+                (error.code === 'runner_active' || error.code === 'seat_kind_unavailable')) {
+                fail('invalid_state', { meeting_state: state.meeting_state, reason: error.code });
+            }
+            throw error;
+        }
+    });
     server.onclose = () => core.close();
     return server;
 }

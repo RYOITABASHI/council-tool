@@ -6,6 +6,7 @@ import type { ClockSample, Deadline, Instant } from './clock.js';
 import { answer } from './model.js';
 import type { Meeting, Missing, NoteAttribution, ReceptionRow, RoundRecord, StoredPacket } from './model.js';
 import type { Round, StoredSeatConfig } from './types.js';
+import { seatClass } from './types.js';
 import { blank, fail, requireArgument } from './validation.js';
 
 export const currentRound = (m: Meeting) => m.rounds.at(-1);
@@ -16,8 +17,9 @@ export const findRow = (r: RoundRecord | undefined, id: string | null) => r?.row
 export const open = (m: Meeting, r: RoundRecord | undefined) => m.state === 'OPEN' && r !== undefined && r === currentRound(m);
 export const pending = (row: ReceptionRow | undefined) =>
   row?.state === 'pending' || row?.state === 'transcribed_pending_attest';
-export const initialReceptionRows = (setup: Meeting['setup'], round: Round): ReceptionRow[] =>
-  setup.seats.map(({ seat_id }) => ({
+export const initialReceptionRows = (setup: Meeting['setup'], round: Round, directedSeatId?: string): ReceptionRow[] =>
+  setup.seats.filter(seat => seat.seat_id === directedSeatId || (seatClass(seat) !== 'real') === (round === 'P'))
+  .map(({ seat_id }) => ({
     seat_id, round, state: 'pending', reason: null, current_packet_id: null, invalidated_packet_id: null,
   }));
 export const bound = (seat: StoredSeatConfig | undefined, id: string) =>
@@ -162,11 +164,12 @@ export function startRound(m: Meeting, round: Round, override: Deadline | undefi
     deadline_at = config.at;
   }
   const r: RoundRecord = {
-    state: { round, phase: 'open', opened_at: iso(now.wall), deadline_at, quorum: settings?.quorum ?? m.setup.quorum ?? null },
+    state: { round, phase: 'open', opened_at: iso(now.wall), deadline_at,
+      quorum: round === 'P' ? null : settings?.quorum ?? m.setup.quorum ?? null },
     ...(directedSeatId === undefined ? {} : { directedSeatId }),
     deadline, relativeSeconds: config?.kind === 'relative' ? config.seconds : null, swept: false, sweepOrder: position,
     summary: null,
-    rows: initialReceptionRows(m.setup, round),
+    rows: initialReceptionRows(m.setup, round, directedSeatId),
   };
   m.rounds.push(r);
   m.state = 'OPEN';

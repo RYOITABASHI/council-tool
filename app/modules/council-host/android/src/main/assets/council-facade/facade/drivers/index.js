@@ -18,8 +18,9 @@ export class CliExecutionError extends Error {
 }
 export const DEFAULT_EXECUTION_BOUNDS = { timeoutMs: 600000, outputLimitBytes: 4194304 };
 export function formatSeatPrompt({ meeting_id, round, seat_id }, packets) {
-    const task = round === 'R0' ? '議題に回答してください。' : round === 'R1' ? '凍結された回答を批評してください。' :
-        '議長が指定した論点の範囲で回答してください。';
+    const task = round === 'R0' ? '議題に回答してください。' :
+        round === 'P' ? '議題と実席の初期見解をもとに、選択肢と反証の手がかりを示してください。' :
+            round === 'R1' ? '凍結された回答を批評してください。' : '議長が指定した論点の範囲で回答してください。';
     return [
         `会議: ${meeting_id} / ラウンド: ${round} / 席: ${seat_id}`,
         task,

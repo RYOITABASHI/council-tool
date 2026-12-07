@@ -1,3 +1,4 @@
+export const seatClass = (seat) => seat.seat_class ?? (seat.persona_id === undefined ? 'real' : 'perspective');
 // PROTOCOL.md §9, PRODUCT.md §3
 const nonWebQuota = { default: 10, max: 20 };
 export const QUOTA_LIMITS = {

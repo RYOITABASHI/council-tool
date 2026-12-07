@@ -7,7 +7,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import { expect, test, vi } from 'vitest';
 import { createCore } from '../src/core/index.js';
-import { createMcpServer } from '../src/mcp/server.js';
+import { createConfiguredMcpServer, createMcpServer } from '../src/mcp/server.js';
 import type { CoreDispatch } from '../src/mcp/server.js';
 
 installXattrTestTransport();
@@ -17,7 +17,10 @@ vi.setConfig({ testTimeout: 60_000 });
 const principal = 'operator';
 
 async function withClient(dispatch: CoreDispatch, run: (client: Client) => Promise<void>) {
-  const server = createMcpServer(dispatch, principal);
+  await withServer(createMcpServer(dispatch, principal), run);
+}
+
+async function withServer(server: ReturnType<typeof createMcpServer>, run: (client: Client) => Promise<void>) {
   const client = new Client({ name: 'council-test', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   try {
@@ -30,7 +33,7 @@ async function withClient(dispatch: CoreDispatch, run: (client: Client) => Promi
   }
 }
 
-test('lists the 17 v1 council tools and forwards core errors unchanged', async () => {
+test('lists the council tools and forwards core errors unchanged', async () => {
   const error = { code: 'invalid_state', detail: { meeting_state: 'OPEN' } };
   await withClient((operation, args, caller) => {
     expect(operation).toBe('open_round');
@@ -55,6 +58,77 @@ test('lists the 17 v1 council tools and forwards core errors unchanged', async (
       content: [{ type: 'text', text: JSON.stringify(error) }],
     });
   });
+});
+
+test('runs CLI perspective seats through MCP and excludes their input from chair synthesis', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'council-mcp-persona-'));
+  const prompts: string[] = [];
+  const server = createConfiguredMcpServer({
+    COUNCIL_HOME: home,
+    COUNCIL_PRINCIPAL: principal,
+    COUNCIL_HUMAN_PRINCIPALS: principal,
+  }, {
+    runCli: async (_config, prompt) => {
+      prompts.push(prompt);
+      if (prompt.startsWith('Chair gate.')) return '{"result":"pass"}';
+      if (prompt.startsWith('Chair synthesis.')) return JSON.stringify({
+        agreements: [], minority_opinions: [], reversal_conditions: [], recommendation: null,
+        cited_materials: [], unverified_items: [], missing_records: [],
+      });
+      if (prompt.includes('ラウンド: P / 席: lens')) return 'Perspective answer marker';
+      return 'Regular answer marker';
+    },
+  });
+  try {
+    await withServer(server, async client => {
+      const seat = (seat_id: string) => ({
+        seat_id, principal: `agent:${seat_id}`, connection: 'cli',
+        role: 'codex-cli', driver_principals: [principal],
+      });
+      const args = {
+        topic: 'What product assumption should we test first?',
+        chair: { principal },
+        seats: [seat('reviewer'), { ...seat('lens'), persona_id: 'jobs' }],
+      };
+      const { tools } = await client.listTools();
+      expect(tools.map(tool => tool.name)).toContain('council.run_meeting');
+      const createSchema = tools.find(tool => tool.name === 'council.create_meeting')!;
+      expect(new AjvJsonSchemaValidator().getValidator(createSchema.inputSchema)(args)).toMatchObject({ valid: true });
+      const unknown = await client.callTool({
+        name: 'council.create_meeting',
+        arguments: { ...args, seats: [seat('reviewer'), { ...seat('lens'), persona_id: 'unknown' }] },
+      });
+      expect(unknown).toMatchObject({
+        isError: true, structuredContent: { code: 'invalid_argument', detail: { persona_id: 'unknown' } },
+      });
+      const created = await client.callTool({ name: 'council.create_meeting', arguments: args });
+      expect(created.isError).not.toBe(true);
+      const { meeting_id } = created.structuredContent as { meeting_id: string };
+      const run = await client.callTool({ name: 'council.run_meeting', arguments: { meeting_id } });
+      expect(run.structuredContent).toMatchObject({ runner: { phase: 'running' } });
+      await vi.waitFor(async () => {
+        const state = await client.callTool({ name: 'council.get_state', arguments: { meeting_id } });
+        expect(state.structuredContent).toMatchObject({
+          meeting_state: 'AWAITING_APPROVAL',
+          perspective_contributions: [expect.objectContaining({
+            seat_class: 'perspective', seat_id: 'lens', persona_id: 'jobs', round: 'P',
+            packet_id: expect.any(String), body: 'Perspective answer marker',
+          })],
+          runner: { phase: 'awaiting_approval' },
+        });
+      }, { timeout: 30000 });
+      const perspectivePrompt = prompts.find(prompt => prompt.includes('ラウンド: P / 席: lens'))!;
+      expect(perspectivePrompt).toMatch(/Steve Jobs|スティーブ・ジョブズ/i);
+      expect(perspectivePrompt).toContain('Regular answer marker');
+      const gatePrompt = prompts.find(prompt => prompt.startsWith('Chair gate.'))!;
+      expect(gatePrompt).not.toContain('Perspective answer marker');
+      const synthesisPrompt = prompts.find(prompt => prompt.startsWith('Chair synthesis.'))!;
+      expect(synthesisPrompt).toContain('Regular answer marker');
+      expect(synthesisPrompt).not.toContain('Perspective answer marker');
+    });
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });
 
 test('creates a meeting and opens R0 with the real core', async () => {

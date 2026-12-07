@@ -19,7 +19,7 @@ const object = (properties: Record<string, Schema>, ...required: string[]) => ({
 
 const id = { type: 'string', pattern: '^[A-Za-z0-9_-]+$' };
 const meeting = { meeting_id: string };
-const round = { type: 'string', pattern: '^R(?:0|[1-9][0-9]*)$' };
+const round = { type: 'string', pattern: '^(?:P|R(?:0|[1-9][0-9]*))$' };
 const seatTarget = { ...meeting, round, seat_id: string };
 const seatTargetKeys = ['meeting_id', 'round', 'seat_id'];
 const submission = { ...seatTarget, body: string, supersedes: nullable(string) };
@@ -40,6 +40,8 @@ const seat = {
   seat_id: { ...id, not: { enum: ['chair', 'human'] } },
   principal: string,
   connection: choices('cli', 'api', 'web', 'local'),
+  seat_class: choices('real', 'perspective', 'critic'),
+  persona_id: id,
   driver_principals: strings,
   quota: positiveInteger,
   optional: boolean,
@@ -71,7 +73,7 @@ export const inputSchemas = {
     chair: object(chair, 'principal'),
   }, 'topic', 'seats', 'chair'),
   open_round: {
-    ...object({ ...meeting, round: choices('R0', 'R1'), deadline,
+    ...object({ ...meeting, round: choices('R0', 'P', 'R1'), deadline,
       mention: object({ seat_id: seat.seat_id, text: string }, 'seat_id', 'text'),
     }, 'meeting_id'),
     oneOf: [{ required: ['round'] }, { required: ['mention'] }],
@@ -176,6 +178,12 @@ export const inputSchemas = {
 } satisfies Record<Operation, Tool['inputSchema']>;
 
 export type CouncilOperation = keyof typeof inputSchemas;
+
+export const runMeetingTool: Tool = {
+  name: 'council.run_meeting',
+  description: 'Start or resume a CLI meeting as its chair. Poll council.get_state for runner progress.',
+  inputSchema: object(meeting, 'meeting_id'),
+};
 
 export const councilTools: Tool[] = Object.entries(inputSchemas).map(([operation, inputSchema]) => ({
   name: `council.${operation}`,

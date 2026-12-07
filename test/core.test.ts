@@ -838,3 +838,53 @@ it('rejects an unknown waiver reason', async () => {
     ...argsForRound(meeting_id), seat_id: 'a', reason_code: 'bogus_code',
   })).rejects.toMatchObject({ code: 'invalid_argument' });
 });
+
+it('restores perspective and critic contributions from P and excludes them from synthesis', async ({ onTestFinished }) => {
+  const home = mkdtempSync(join(tmpdir(), 'council-perspectives-'));
+  let core = new Core({ home });
+  onTestFinished(() => {
+    core.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const { meeting_id } = await core.create_meeting(human, {
+    topic: 'Perspective round', chair: { principal: human.id },
+    seats: [
+      { seat_id: 'a', principal: seat, connection: 'cli' },
+      { seat_id: 'lens', principal: 'lens-user', connection: 'cli', persona_id: 'steve-jobs' },
+      { seat_id: 'critic', principal: 'critic-user', connection: 'cli', seat_class: 'critic' },
+    ],
+  });
+  const open = (round: string) => core.open_round(human, { meeting_id, round });
+  const submit = (principal: string, round: string, seat_id: string, body: string) =>
+    core.submit_answer(principal, { meeting_id, round, seat_id, body, claims: [] });
+  await open('R0');
+  await expect(submit('lens-user', 'R0', 'lens', 'Wrong round')).rejects.toMatchObject({ code: 'invalid_state' });
+  await submit(seat, 'R0', 'a', 'Initial view');
+  await expect(open('R1')).rejects.toMatchObject({ code: 'invalid_state' });
+  await open('P');
+  expect((await core.get_packets('lens-user', { meeting_id, caller_seat_id: 'lens' })).new_packets)
+    .toEqual(expect.arrayContaining([expect.objectContaining({ body: { body: 'Initial view', claims: [] } })]));
+  const { packet_id } = await submit('lens-user', 'P', 'lens', 'Perspective contribution');
+  await submit('critic-user', 'P', 'critic', 'Critic contribution');
+  core.close();
+  core = new Core({ home });
+  await open('R1');
+  expect((await core.get_packets(seat, { meeting_id, caller_seat_id: 'a' })).new_packets)
+    .toEqual(expect.arrayContaining([expect.objectContaining({ body: { body: 'Perspective contribution', claims: [] } })]));
+  await submit(seat, 'R1', 'a', 'Revised view');
+  await core.chair_gate(human, { meeting_id, result: 'pass' });
+  const state = await core.get_state(human, { meeting_id });
+  expect(state.perspective_contributions).toMatchObject([
+    { seat_id: 'lens', seat_class: 'perspective', persona_id: 'steve-jobs', round: 'P', packet_id,
+      body: 'Perspective contribution' },
+    { seat_id: 'critic', seat_class: 'critic', round: 'P', body: 'Critic contribution' },
+  ]);
+  expect((await core.getSynthesisPackets(human, { meeting_id })).map(({ packet }) => packet.header.seat_id))
+    .toEqual([null, 'a', 'a', null]);
+  await expect(core.synthesize(human, {
+    meeting_id, body: { ...draft, cited_materials: [{ material_ref: 'packet:' + packet_id }] },
+  })).rejects.toMatchObject({ code: 'invalid_state' });
+  const { synthesis_packet } = await core.synthesize(human, { meeting_id, body: draft });
+  expect(synthesis_packet.body.reception_summary).not.toContain('P:');
+  expect(synthesis_packet.body.unverified_items.map(({ seat_id }) => seat_id)).toEqual(['a', 'a']);
+});

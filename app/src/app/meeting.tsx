@@ -23,7 +23,7 @@ import { buildTimeline, receptionRowsForRound, supersededInfo, topicOf } from '.
 import type { TimelineItem } from '../model';
 import { loadSettings, markMeetingSeen, saveSettings } from '../storage';
 import type { DisplayStyle } from '../storage';
-import { isPacketKind } from '../types';
+import { isPacketKind, realSeatIds } from '../types';
 import type { ApproveDecision, GetPacketsResponse, MeetingData, PacketEntry, Round, RoundState, RunnerState } from '../types';
 import { navigationGate } from '../navigationGate';
 
@@ -508,7 +508,7 @@ function MeetingView({ fixture, meetingId, updatedAt }: { fixture: boolean; meet
     ? receptionRowsForRound(state, openRound.round).filter(row => row.state === 'pending').map(row => row.seat_id)
     : [];
   const waiting = waitingSeats.join('、');
-  const progress = openRound && `${openRound.round} ${roundPurpose(openRound.round)}${waiting ? ` ・ 回答待ち ${waiting}` : ''}`;
+  const progress = openRound && `${openRound.round} ${roundPurpose(openRound.round)}${waiting ? ` ・ ${openRound.round === 'P' ? '視点提示' : '回答'}待ち ${waiting}` : ''}`;
   const typing = phase === 'OPEN' && runner?.phase === 'running' && waiting
     ? `${waiting} が入力中…`
     : undefined;
@@ -525,7 +525,7 @@ function MeetingView({ fixture, meetingId, updatedAt }: { fixture: boolean; meet
     !state.round_states.some(round => round.phase === 'open') &&
     (runner?.phase === 'idle' || runner?.phase === 'done' || runner?.phase === 'error' ||
       runner?.phase === 'awaiting_approval');
-  const seatIds = useMemo(() => state?.seats.map(seat => seat.seat_id) ?? [], [state?.seats]);
+  const seatIds = useMemo(() => realSeatIds(state?.seats ?? []), [state?.seats]);
   const explicitSeat = addressee !== undefined && seatIds.includes(addressee) ? addressee : undefined;
   // The addressee is only ever an explicit selection (picker or candidate tap), never inferred from the text.
   const seatId = explicitSeat;
@@ -816,7 +816,7 @@ function MeetingView({ fixture, meetingId, updatedAt }: { fixture: boolean; meet
     <SeatRosterProvider seats={state?.seats ?? noSeats}>
     <KeyboardAvoidingView style={[styles.screen, { backgroundColor: colors.chatBg }]}
       behavior={!fixture && Platform.OS === 'ios' ? 'padding' : undefined}>
-      <ChatHeader title={(data && topicOf(data.packets)) || '会議'} count={state?.seats.length}
+      <ChatHeader title={(data && topicOf(data.packets)) || '会議'} count={state ? seatIds.length : undefined}
         onBack={goBack} backgroundColor={colors.chatBg}>
         {/* Reads as the current style; a tap switches to the other one. */}
         <HeaderPill text={styleNames[displayStyle]}
