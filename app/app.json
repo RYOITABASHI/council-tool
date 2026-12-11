@@ -23,7 +23,8 @@
     },
     "plugins": [
       "expo-router",
-      "./plugins/with-council-host"
+      "./plugins/with-council-host",
+      "./plugins/with-hermes-aarch64-host"
     ],
     "scheme": "counciltool"
   }
