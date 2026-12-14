@@ -9,8 +9,10 @@ import { loadPersonaRegistry } from '../core/personas.js';
 import type { Persona } from '../core/personas.js';
 import { blank, record, requireArgument, validate } from '../core/validation.js';
 import type { runCli } from '../drivers/index.js';
+import { resolveHttpSeatConfigs } from '../drivers/openai-compatible.js';
+import type { HttpSeatKind } from '../drivers/openai-compatible.js';
 import { createSeatExecutor } from '../drivers/remote.js';
-import { assertCliCommandsResolvable, cliSeatKindAvailability, createExecutorHealthCache, resolveCliConfigs } from './cli-config.js';
+import { assertCliCommandsResolvable, cliSeatKindAvailability, createExecutorHealthCache, resolveCliConfigs, resolveExecutionBounds } from './cli-config.js';
 import { HostRunner, isCliSeatKind } from './host-runner.js';
 import { createMeetingViews } from './meeting-views.js';
 import { createPairing, isClaimRequestAllowed, pairingBaseUrl } from './pairing.js';
@@ -47,7 +49,8 @@ async function readJson(request: IncomingMessage, allowEmpty = false): Promise<R
   return body;
 }
 
-function createArgs(body: Record<string, unknown>, principal: string, getPersona: (id: string) => Persona) {
+function createArgs(body: Record<string, unknown>, principal: string, getPersona: (id: string) => Persona,
+  httpKinds: ReadonlySet<HttpSeatKind> = new Set()) {
   const { topic, seats, persona_selection_reason, ...unknownFields } = body;
   requireArgument(Object.keys(unknownFields).length === 0 && typeof topic === 'string' && !blank(topic) &&
     Array.isArray(seats) && seats.length > 0);
@@ -74,7 +77,11 @@ function createArgs(body: Record<string, unknown>, principal: string, getPersona
     topic, chair: { principal }, human_participants: [principal], seats: configuredSeats,
     ...(persona_selection_reason === undefined ? {} : { persona_selection_reason }),
   });
-  if (configuredSeats.some(seat => seat.connection !== 'cli')) throw { code: 'seat_kind_unavailable' };
+  // api / local seats are creatable only when that kind's OpenAI-compatible
+  // endpoint is configured on this host; the runner re-checks at start.
+  if (configuredSeats.some(seat => seat.connection !== 'cli' && !httpKinds.has(seat.connection as HttpSeatKind))) {
+    throw { code: 'seat_kind_unavailable' };
+  }
   return args;
 }
 
@@ -84,6 +91,8 @@ export function createConfiguredHttpServer(env: NodeJS.ProcessEnv = process.env,
   const expectedAuthorization = Buffer.from(`Bearer ${token}`);
   const views = createMeetingViews(env);
   const cliConfigs = resolveCliConfigs(env);
+  const httpConfigs = resolveHttpSeatConfigs(env, resolveExecutionBounds(env));
+  const httpKinds = new Set(Object.keys(httpConfigs) as HttpSeatKind[]);
   const executorHealth = createExecutorHealthCache(env);
   let personas: ReturnType<typeof loadPersonaRegistry> | undefined;
   const getPersonas = () => personas ??= loadPersonaRegistry(env.COUNCIL_PERSONAS_DIR);
@@ -94,6 +103,7 @@ export function createConfiguredHttpServer(env: NodeJS.ProcessEnv = process.env,
   };
   const runner = new HostRunner(views.getCore, views.principal, options.runCli ?? createSeatExecutor(env), cliConfigs, {
     seatPromptPrefix: personaSeatPrompt(getPersona),
+    httpConfigs,
   });
   const pairing = createPairing(env, token);
 
@@ -129,7 +139,7 @@ export function createConfiguredHttpServer(env: NodeJS.ProcessEnv = process.env,
       if (path === '/meetings') {
         if (request.method === 'GET') return sendJson(response, 200, views.list());
         if (request.method === 'POST') {
-          const args = createArgs(await readJson(request), views.principal, getPersona);
+          const args = createArgs(await readJson(request), views.principal, getPersona, httpKinds);
           const { meeting_id } = await views.getCore().create_meeting(views.principal, args);
           return sendJson(response, 201, { meeting_id });
         }

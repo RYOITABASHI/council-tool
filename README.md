@@ -47,7 +47,7 @@ You can run this with zero API spend: subscription-based CLI/web seats plus a lo
 
 ## Status
 
-Implemented: the core meeting engine and store, the MCP server, the HTTP facade with its host runner (CLI seats, interruption reconciliation, execution bounds), the Fold hosting scripts under `scripts/fold/`, and the Expo Android app under `app/`. The engine test suite runs in two store modes (linked and link-free) and the full meeting flow — create, rounds, synthesis, human approval, and resume after a mid-run kill — is verified end-to-end on a single Android device. On-device operation is verified, not just unit-tested: the facade runs supervised on the phone and passed a formal 24-hour residency acceptance (2026-11-28), both CLI seat kinds (codex-cli and claude-code-cli) have completed real meetings through the on-device facade, and the Android app has verified multiple seats of the same kind in one meeting, live following of the device's light/dark appearance, mention replies anchored to the exact note that was sent, and resuming a meeting from the app after the host process was killed mid-round. See `PLAN.md` for the phase breakdown and `PROTOCOL.md` / `PRODUCT.md` for the specification.
+Implemented: the core meeting engine and store, the MCP server, the HTTP facade with its host runner (CLI seats and OpenAI-compatible API/local seats, interruption reconciliation, execution bounds), the Fold hosting scripts under `scripts/fold/`, and the Expo Android app under `app/`. The engine test suite runs in two store modes (linked and link-free) and the full meeting flow — create, rounds, synthesis, human approval, and resume after a mid-run kill — is verified end-to-end on a single Android device. On-device operation is verified, not just unit-tested: the facade runs supervised on the phone and passed a formal 24-hour residency acceptance (2026-11-28), both CLI seat kinds (codex-cli and claude-code-cli) have completed real meetings through the on-device facade, and the Android app has verified multiple seats of the same kind in one meeting, live following of the device's light/dark appearance, mention replies anchored to the exact note that was sent, and resuming a meeting from the app after the host process was killed mid-round. See `PLAN.md` for the phase breakdown and `PROTOCOL.md` / `PRODUCT.md` for the specification.
 
 ## Trying the preview
 
@@ -58,6 +58,26 @@ The preview is invite-only while it stabilises. You need an Android phone runnin
 council-tool is bring-your-own-subscription. It drives the official Codex and Claude Code CLIs that **you** install, unmodified, on your own machine, signed in with **your own** account through each CLI's own login flow. The app and backend never see, store, or transmit your credentials, embed no API keys, bundle neither vendor's binary, and proxy nothing through any server of ours — a seat invocation is a local process spawn of the CLI, the same binary you would run in a terminal.
 
 Your use of those CLIs remains governed by the vendors' own terms — [OpenAI's Terms of Use](https://openai.com/policies/terms-of-use/) for Codex and [Anthropic's Consumer Terms](https://www.anthropic.com/legal/consumer-terms) and [Claude Code legal notes](https://code.claude.com/docs/en/legal-and-compliance) for Claude Code. Read them before automating seats: in particular, Anthropic designates API-key authentication (its Commercial Terms) as the developer path and restricts routing subscription-plan credentials on behalf of others, so if you build a product or run seats for other people, use API-key seats. Nothing here is endorsed by OpenAI or Anthropic.
+
+## API and local seats (automatic execution)
+
+Seats with connection `"api"` or `"local"` run automatically through one driver for OpenAI-compatible chat-completions endpoints: it posts the seat prompt as a single user message to `POST {baseUrl}/chat/completions` and submits `choices[0].message.content` as the seat's answer, under the same execution bounds and error dispositions as the CLI drivers. One driver covers both kinds because cloud APIs and local model servers expose the same endpoint shape.
+
+Configuration is environment-only, per kind. A kind's seats become available (creatable and runnable) only when its base URL and model are both set; the API key is optional and is sent as a Bearer header — it is never logged or included in error messages.
+
+| Kind | Variables |
+| --- | --- |
+| `api` | `COUNCIL_API_BASE_URL`, `COUNCIL_API_MODEL`, `COUNCIL_API_KEY` (optional) |
+| `local` | `COUNCIL_LOCAL_BASE_URL`, `COUNCIL_LOCAL_MODEL`, `COUNCIL_LOCAL_API_KEY` (optional) |
+
+The shared execution bounds `COUNCIL_EXECUTION_TIMEOUT_MS` and `COUNCIL_EXECUTION_OUTPUT_LIMIT_BYTES` apply to HTTP seats as well. Endpoint examples:
+
+- OpenAI: `COUNCIL_API_BASE_URL=https://api.openai.com/v1`, `COUNCIL_API_MODEL=<model>`, `COUNCIL_API_KEY=<your key>`
+- Ollama: `COUNCIL_LOCAL_BASE_URL=http://127.0.0.1:11434/v1`, `COUNCIL_LOCAL_MODEL=<model>` (no key)
+- LM Studio: `COUNCIL_LOCAL_BASE_URL=http://127.0.0.1:1234/v1`, `COUNCIL_LOCAL_MODEL=<model>` (no key)
+- vLLM: `COUNCIL_LOCAL_BASE_URL=http://127.0.0.1:8000/v1`, `COUNCIL_LOCAL_MODEL=<model>` (key only if your server requires one)
+
+Seats are requested with `kind: "api"` or `kind: "local"` when creating a meeting through the HTTP facade, exactly like the CLI seat kinds. If the kind is not configured on the host, creation and start fail with `seat_kind_unavailable`, as before.
 
 ---
 

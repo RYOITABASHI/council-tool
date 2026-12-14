@@ -89,7 +89,7 @@ export async function getSeatInput(assignment: SeatAssignment, call: ToolCaller)
   };
 }
 
-function readAnswer(stdout: string): AnswerBody {
+export function readAnswer(stdout: string): AnswerBody {
   const content = stdout.trim();
   if (!content) throw new Error('CLI returned an empty answer');
 
