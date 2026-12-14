@@ -519,6 +519,48 @@ describe('ordered processing and recovery', () => {
     }
   });
 
+  it('skips idle poll reloads yet still detects a peer commit after an external preload', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'council-poll-token-'));
+    vi.useFakeTimers();
+    const clock = {
+      epoch: 'test',
+      now: () => {
+        const monotonic = BigInt(Date.now()) * 1_000_000n;
+        return { monotonic, wall: epoch + monotonic };
+      },
+    };
+    const backend = new FileStore(home, clock);
+    const loads = vi.spyOn(backend, 'load');
+    const core = new Core({ store: backend, clock });
+    const writer = new Core({ home, clock });
+    try {
+      // The construction-time restore commits the initial checkpoint after
+      // the token probe, so the first poll refreshes once to sync the token.
+      await vi.advanceTimersByTimeAsync(250);
+      const settled = loads.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(loads.mock.calls.length).toBe(settled);
+
+      const { meeting_id } = await writer.create_meeting(human, testSetup);
+      // An external preload advances the store's own load baseline, so
+      // hasChanges can no longer see the commit. The poll gate compares the
+      // published snapshot against the core's own restored token instead,
+      // so the commit is still detected on the next poll.
+      backend.load();
+      expect(backend.hasChanges()).toBe(false);
+      const preloaded = loads.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(loads.mock.calls.length).toBeGreaterThan(preloaded);
+      await expect(core.get_state(human, { meeting_id }))
+        .resolves.toMatchObject({ meeting_state: expect.any(String) });
+    } finally {
+      writer.close();
+      core.close();
+      vi.useRealTimers();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it('retains sub-nanosecond absolute precision and does not move a deadline after a wall jump', async () => {
     let ticks = 0n;
     let wall = epoch;
