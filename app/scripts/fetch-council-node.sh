@@ -26,7 +26,7 @@ prefix="$work/tree/data/data/com.termux/files/usr"
 install -m 755 "$prefix/bin/node" "$work/libs/libcouncil_node.so"
 # Android's APK extractor expects lib*.so. The service supplies the original
 # linker names via symlinks in a directory private to the Node child.
-for soname in libz.so.1 libcares.so libsqlite3.so libcrypto.so.3 libssl.so.3 \
+for soname in libz.so.1 libcares.so libsqlite3.so libcrypto.so.4 libssl.so.4 \
   libicui18n.so.79 libicuuc.so.79 libicudata.so.79 libc++_shared.so; do
   install -m 755 "$prefix/lib/$soname" "$work/libs/libcouncil_${soname#lib}.so"
 done

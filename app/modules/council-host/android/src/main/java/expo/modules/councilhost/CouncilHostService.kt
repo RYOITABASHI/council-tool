@@ -687,7 +687,7 @@ class CouncilHostService : Service() {
     const val TAG = "CouncilHost"
     const val ASSETS = "council-facade"
     val SONAMES = listOf(
-      "libz.so.1", "libcares.so", "libsqlite3.so", "libcrypto.so.3", "libssl.so.3",
+      "libz.so.1", "libcares.so", "libsqlite3.so", "libcrypto.so.4", "libssl.so.4",
       "libicui18n.so.79", "libicuuc.so.79", "libicudata.so.79", "libc++_shared.so"
     )
   }
