@@ -2,16 +2,12 @@ import { continuation } from '../core/context-bundle.js';
 import { ERROR_CODES } from '../core/types.js';
 import { record } from '../core/validation.js';
 import { CliExecutionError, formatSeatPrompt, runCli, runCliSeat } from '../drivers/index.js';
+import { runHttpSeat } from '../drivers/openai-compatible.js';
 import { gateArgs, gateInstructions, synthesisArgs, synthesisInstructions } from './chair-output.js';
 export { continuation };
 export const cliSeatKinds = { 'codex-cli': 'codex', 'claude-code-cli': 'claude' };
 export const isCliSeatKind = (value) => typeof value === 'string' && Object.hasOwn(cliSeatKinds, value);
 class RunnerError extends Error {
-}
-function cliSeat({ seat_id, connection, role }) {
-    if (connection !== 'cli' || !isCliSeatKind(role))
-        throw { code: 'seat_kind_unavailable' };
-    return { seat_id, kind: cliSeatKinds[role] };
 }
 function stateConflict(meeting_state) {
     throw { code: 'invalid_state', detail: { meeting_state } };
@@ -37,6 +33,21 @@ export class HostRunner {
     }
     cliConfig(kind) {
         return this.cliConfigs[kind] ?? { kind };
+    }
+    /**
+     * Resolve a meeting seat to the driver that can execute it. The dispatch
+     * key is the seat's connection method: "cli" seats map through their role
+     * to a CLI kind, while "api" / "local" seats run through the
+     * OpenAI-compatible HTTP driver when (and only when) that kind is
+     * configured on this host. Anything else is seat_kind_unavailable.
+     */
+    seatFor({ seat_id, connection, role }) {
+        if (connection === 'cli' && isCliSeatKind(role))
+            return { seat_id, kind: cliSeatKinds[role] };
+        if ((connection === 'api' || connection === 'local') && this.options.httpConfigs?.[connection]) {
+            return { seat_id, kind: connection };
+        }
+        throw { code: 'seat_kind_unavailable' };
     }
     hasStatus(meeting_id) {
         return this.states.has(meeting_id);
@@ -99,7 +110,7 @@ export class HostRunner {
             if (state.meeting_state !== 'CREATED')
                 stateConflict(state.meeting_state);
             state.seats.forEach(seat => {
-                cliSeat(seat);
+                this.seatFor(seat);
                 this.options.seatPromptPrefix?.(seat);
             });
             await core.open_round(this.principal, { meeting_id, round: 'R0' });
@@ -116,7 +127,7 @@ export class HostRunner {
             const addressed = state.seats.find(seat => seat.seat_id === mention.seat_id);
             if (!addressed)
                 throw { code: 'not_found' };
-            cliSeat(addressed);
+            this.seatFor(addressed);
             // The facade mention route records the note as the human's, addressed to the seat.
             // The committed note's packet_id rides back in the response so the app can anchor
             // on exactly this note instead of re-identifying it in refreshed packets.
@@ -135,10 +146,11 @@ export class HostRunner {
             if (!inPipeline(state.meeting_state))
                 stateConflict(state.meeting_state);
             const plan = continuation(state);
-            plan.seats.forEach(cliSeat);
+            plan.seats.forEach(seat => this.seatFor(seat));
             // R1 is mandatory after an undirected R0, with fresh assignments for every seat.
-            if (plan.step === 'round' && plan.round === 'R0' && !plan.directed)
-                state.seats.forEach(cliSeat);
+            if (plan.step === 'round' && plan.round === 'R0' && !plan.directed) {
+                state.seats.forEach(seat => this.seatFor(seat));
+            }
             return () => this.continueRun(meeting_id);
         });
     }
@@ -201,7 +213,7 @@ export class HostRunner {
                     await this.synthesize(meeting_id);
                     break;
                 case 'round': {
-                    const seats = plan.seats.map(cliSeat);
+                    const seats = plan.seats.map(seat => this.seatFor(seat));
                     for (const { seat_id } of plan.waive) {
                         await core.waive_seat(this.principal, {
                             meeting_id, round: plan.round, seat_id, reason_code: 'chair_judgment',
@@ -250,7 +262,15 @@ export class HostRunner {
                 : this.options.seatPromptPrefix?.(seat);
             const prompt = prefix ? `${prefix}\n\n${body}` : body;
             try {
-                await runCliSeat({ ...assignment, prompt }, this.cliConfig(kind), submit, this.execute);
+                if (kind === 'api' || kind === 'local') {
+                    const httpConfig = this.options.httpConfigs?.[kind];
+                    if (!httpConfig)
+                        throw { code: 'seat_kind_unavailable' };
+                    await runHttpSeat({ ...assignment, prompt }, httpConfig, submit, this.options.httpExecute);
+                }
+                else {
+                    await runCliSeat({ ...assignment, prompt }, this.cliConfig(kind), submit, this.execute);
+                }
             }
             catch (error) {
                 if (error instanceof CliExecutionError) {

@@ -123,6 +123,7 @@ export class Core {
     tail = Promise.resolve();
     timer;
     storePoll;
+    storeToken;
     position = 0;
     closed = false;
     constructor(options = {}) {
@@ -138,6 +139,9 @@ export class Core {
         this.isHuman = options.isHuman;
         this.clockEpoch = epoch;
         const store = this.store;
+        // Fingerprint the published snapshot before the initial restore, so the
+        // poll baseline never claims a snapshot newer than the restored one.
+        const restoredToken = store ? this.probeStoreToken() : undefined;
         this.clock = {
             now: () => {
                 const sample = clock.now();
@@ -167,11 +171,20 @@ export class Core {
             throw error;
         }
         if (store) {
+            this.storeToken = restoredToken;
             // One interval both detects late activation and polls an active backend.
             this.storePoll = setInterval(() => {
                 void this.refreshStore().catch(() => undefined);
             }, storePollIntervalMs);
             this.storePoll.unref();
+        }
+    }
+    probeStoreToken() {
+        try {
+            return this.accessStore(() => this.store?.snapshotToken?.());
+        }
+        catch {
+            return undefined;
         }
     }
     accessStore(work) {
@@ -231,6 +244,23 @@ export class Core {
         const store = this.store;
         if (this.closed || !store)
             return;
+        const token = this.probeStoreToken();
+        if (token !== undefined) {
+            // Gate the poll on the snapshot this core last restored, fingerprinted
+            // by the store (identity + bytes of the published manifest). An equal
+            // token means the published snapshot is exactly the restored one, so a
+            // reload could not observe anything new: skip the enqueue entirely.
+            // The baseline is this core's own, not the store's load baseline, so a
+            // host preloading the store through load() cannot mask a peer commit.
+            if (token === this.storeToken)
+                return;
+            await this.enqueue(admitted => this.sweepBefore(admitted), true);
+            // Record the token that triggered the refresh, not a fresh probe: if a
+            // peer committed again while the refresh ran, the next poll still sees
+            // a different token and refreshes again.
+            this.storeToken = token;
+            return;
+        }
         // Poll transactional peers even when an adapter preloaded the latest snapshot
         // before exposing its transaction lock.
         if (this.storeTransaction() || this.accessStore(() => store.hasChanges?.() ?? true)) {

@@ -51,7 +51,7 @@ export async function getSeatInput(assignment, call) {
         },
     };
 }
-function readAnswer(stdout) {
+export function readAnswer(stdout) {
     const content = stdout.trim();
     if (!content)
         throw new Error('CLI returned an empty answer');

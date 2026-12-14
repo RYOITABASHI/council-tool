@@ -1940,6 +1940,35 @@ export class FileStore {
             return this.withSnapshot(fd, directory, access?.presence ?? new StorePresence(), work);
         });
     }
+    snapshotToken() {
+        this.validateEpoch();
+        let fd;
+        try {
+            fd = openRegular(join(this.root, 'manifest.json'));
+        }
+        catch (error) {
+            // No manifest file means no snapshot has been published yet; that is a
+            // determined state, not a fingerprint failure.
+            if (error.code === 'ENOENT')
+                return 'unpublished';
+            return undefined;
+        }
+        try {
+            // Publication rewrites the manifest in place (same identity, new bytes),
+            // so stat metadata alone cannot prove the snapshot is unchanged: pair the
+            // identity with a digest of the bytes, the same pair hasChanges compares.
+            // A torn read during a concurrent publication can only produce a token
+            // that differs from the reader's baseline, never a false match.
+            const identity = fstatSync(fd, { bigint: true });
+            return `${identity.dev}:${identity.ino}:${contentDigest(readFileSync(fd))}`;
+        }
+        catch {
+            return undefined;
+        }
+        finally {
+            closeSync(fd);
+        }
+    }
     hasChanges() {
         this.validateEpoch();
         return this.readSnapshot(({ snapshot }) => this.changedSinceLoad(snapshot));
